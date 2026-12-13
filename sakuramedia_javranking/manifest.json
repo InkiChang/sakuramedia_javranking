@@ -5,12 +5,12 @@
     "zh-CN": "JavRanking 影片排行榜",
     "en": "JavRanking Movie Rankings"
   },
-  "description": "同步 JavRanking 的四个榜单，支持一次手动同步或每周定时更新。",
+  "description": "同步 JavRanking 的七个榜单，支持手动同步与每日定时更新。",
   "description_i18n": {
-    "zh-CN": "同步 JavRanking 的四个榜单，支持一次手动同步或每周定时更新。",
-    "en": "Sync four JavRanking boards with manual and weekly scheduled updates."
+    "zh-CN": "同步 JavRanking 的七个榜单，支持手动同步与每日定时更新。",
+    "en": "Sync seven JavRanking boards with manual and daily scheduled updates."
   },
-  "version": "1.3.2",
+  "version": "2.0.0",
   "host_api_version": 18,
   "requires_python": ">=3.10",
   "dependencies": []

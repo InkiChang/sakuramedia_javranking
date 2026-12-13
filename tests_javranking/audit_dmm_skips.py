@@ -1,4 +1,13 @@
-"""Run inside the disposable test app, for one completed DMM-only run/log."""
+"""Retired historical audit for the v1 DMM weekly board (``dmm_weekly``).
+
+This script is kept for traceability only. It expects a completed DMM-only
+run/log from v1, where ``board_key`` was ``dmm_weekly``; the v2 plugin ships
+seven different boards and no longer has that key. It is not part of v2
+acceptance, must not be extended to other boards, and its output must not be
+used to judge v2 coverage.
+
+Run inside the disposable test app, for one completed v1 DMM-only run/log.
+"""
 import json
 import re
 import sys
