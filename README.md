@@ -95,7 +95,7 @@ python /app/cli.py aps javranking-board --params-json '{"board_key":"weekly_hot"
 python3 build.py
 ```
 
-构建脚本会从 `sakuramedia_javranking/manifest.json` 读取版本号并据此命名输出，自动收录 `sakuramedia_javranking/` 包目录下的发布文件，校验 ZIP 根布局与内容后输出 `dist/*.zip` 和 SHA-256。它拒绝覆盖已存在的压缩包或校验文件，需要重跑时先自行删除。旧版独立的打包目录已移除，请勿再使用旧路径。
+构建脚本会从 `sakuramedia_javranking/manifest.json` 读取版本号并据此命名输出，自动收录 `sakuramedia_javranking/` 包目录下的发布文件，并把它们放在 ZIP 根目录，确保 SakuraMedia 插件安装器能直接读取 `manifest.json`；随后校验 ZIP 内容并输出 `dist/*.zip` 和 SHA-256。它拒绝覆盖已存在的压缩包或校验文件，需要重跑时先自行删除。旧版独立的打包目录已移除，请勿再使用旧路径。
 
 ## 测试
 

@@ -18,7 +18,8 @@ Behaviour:
   (__pycache__, *.pyc/*.pyo/*.pyd, hidden files, editor/OS noise) are skipped.
 - REQUIRED_MEMBERS is a hard floor: if any of them is missing, the build fails
   before writing an archive.
-- The ZIP root is the sakuramedia_javranking/ directory.
+- The ZIP root directly contains manifest.json and the other plugin files, as
+  required by SakuraMedia's plugin ZIP installer.
 - Refuses to package planning notes (V2_PLAN_20261213.md,
   BOARD_CANDIDATES_20261213.md, UPDATE_NOTES_20261213.md) even if one is
   accidentally placed inside the package directory.
@@ -137,7 +138,10 @@ def main(argv=None):
         return _fail(problem)
 
     sources = [PACKAGE / member for member in members]
-    arcnames = [f'{PACKAGE_NAME}/{member}' for member in members]
+    # SakuraMedia's ZIP installer reads manifest.json from the archive root;
+    # adding a package-directory prefix makes an otherwise valid release
+    # appear to have no manifest.
+    arcnames = members
 
     target.parent.mkdir(parents=True, exist_ok=True)
     handle, temp_name = tempfile.mkstemp(

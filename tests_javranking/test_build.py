@@ -37,7 +37,7 @@ def expected_members(package):
             continue
         if path.suffix.lower() in {'.pyc', '.pyo', '.pyd'}:
             continue
-        members.append(f'{PACKAGE}/{relative.as_posix()}')
+        members.append(relative.as_posix())
     return members
 
 
@@ -96,12 +96,11 @@ def test_zip_root_layout_and_member_contents(repo):
     with zipfile.ZipFile(default_archive(repo)) as handle:
         assert handle.namelist() == expected
         for arcname in expected:
-            relative = arcname.split('/', 1)[1]
-            assert handle.read(arcname) == (repo / PACKAGE / relative).read_bytes()
+            assert handle.read(arcname) == (repo / PACKAGE / arcname).read_bytes()
 
-    assert all(name.startswith(f'{PACKAGE}/') for name in expected)
+    assert all(not name.startswith(f'{PACKAGE}/') for name in expected)
     for name in REQUIRED:
-        assert f'{PACKAGE}/{name}' in expected
+        assert name in expected
 
 
 def test_new_package_files_are_packaged_automatically(repo):
@@ -113,8 +112,8 @@ def test_new_package_files_are_packaged_automatically(repo):
     result = run_build(repo)
     assert result.returncode == 0, result.stderr
     names = archive_names(default_archive(repo))
-    assert f'{PACKAGE}/boards_v2.py' in names
-    assert f'{PACKAGE}/resources/tables.json' in names
+    assert 'boards_v2.py' in names
+    assert 'resources/tables.json' in names
 
 
 def test_planning_notes_at_repo_root_are_not_packaged(repo):
