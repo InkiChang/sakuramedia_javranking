@@ -348,7 +348,7 @@ def fetch_awarded(cache_path):
     return numbers
 
 
-def fetch_with_selection(board_key, period=''):
+def fetch_with_selection(board_key, period='', directory_doc=None):
     """Fetch a board and return ``(numbers, selection)``.
 
     The separate selection object lets a caller persist the actual monthly
@@ -359,7 +359,8 @@ def fetch_with_selection(board_key, period=''):
     except KeyError as exc:
         raise ValueError(f'未知榜单 board_key: {board_key}') from exc
     if board_key in MONTHLY_BOARDS:
-        directory_doc = read_directory()
+        if directory_doc is None:
+            directory_doc = read_directory()
         requested_period = period if period not in ('', 'all') else None
         slug, selected_period = resolve_monthly_slug(board_key, directory_doc, period=requested_period)
     else:

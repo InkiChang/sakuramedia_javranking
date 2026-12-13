@@ -40,8 +40,10 @@ class Host:
 
     def sync_ranking_board(self, source, key, period):
         assert source == 'javranking_cc'
-        self.calls.append((key, period, self.boards[key].fetch_numbers(period)))
-        return {'stored_items': len(self.calls[-1][2])}
+        numbers = self.boards[key].fetch_numbers(period)
+        assert self.boards[key].fetch_numbers(period) == numbers
+        self.calls.append((key, period, numbers))
+        return {'stored_items': len(numbers)}
 
     def emit(self, **kwargs):
         pass
@@ -49,54 +51,81 @@ class Host:
 
 def test_scheduled_and_manual_full_sync(plugin, monkeypatch):
     downloads = []
+    selections = []
 
     def fetch(key, period):
         downloads.append((key, period))
         return [f'AAA-{i:03}' for i in range(plugin.MIN_ITEMS[key])]
 
+    def fetch_with_selection(key, period, directory_doc=None):
+        selections.append((key, period))
+        return fetch(key, period), (key, f'{key}-2026-01', '2026-01')
+
     monkeypatch.setattr(plugin, 'fetch', fetch)
     monkeypatch.setattr(plugin, 'fetch_awarded', lambda path: fetch('awarded', 'all'))
+    monkeypatch.setattr(plugin, 'fetch_with_selection', fetch_with_selection)
+    directory_reads = []
+    monkeypatch.setattr(plugin, 'read_directory', lambda: directory_reads.append('read') or 'directory')
     host = Host(plugin)
-    keys = ['dmm_weekly', 'weekly_hot', 'javlibrary', 'awarded']
+    keys = list(plugin.BOARDS)
     assert list(host.boards) == keys
+    assert list(plugin.MIN_ITEMS) == keys
     assert not downloads
     assert all(b.supported_periods == ('all',) and b.default_period == 'all'
                for b in host.boards.values())
     full, single = host.registration.jobs
-    assert full.default_cron == '20 4 * * 1' and full.manual_trigger_allowed
+    assert full.default_cron == '20 4 * * *' and full.manual_trigger_allowed
+    assert '七个榜单' in full.cli_help
+    assert [job.task_key for job in host.registration.jobs] == [
+        'javranking_weekly', 'javranking_board']
     assert single.manual_only
     assert list(full.build_executor({})(host)) == keys
     assert downloads == [(key, 'all') for key in keys]
+    assert selections == [(key, 'all') for key in keys
+                          if key in ('javlibrary_monthly', 'fanza_monthly',
+                                     'javdb_censored_monthly')]
+    assert directory_reads == ['read']
     assert [(key, period) for key, period, _ in host.calls] == downloads
     assert not host.imports
+    assert [len(numbers) for _, _, numbers in host.calls] == [plugin.MIN_ITEMS[key] for key in keys]
+    full.build_executor({})(host)
+    assert len(downloads) == 2 * len(keys)
+    assert len(selections) == 2 * 3
+    assert directory_reads == ['read', 'read']
     host.boards[keys[0]].fetch_numbers('all')
-    assert len(downloads) == len(keys) + 1  # snapshots are not shared across runs
+    assert len(downloads) == 2 * len(keys) + 1  # snapshots are not shared across runs
 
 
 def test_short_board_does_not_block_remaining_boards(plugin, monkeypatch):
-    monkeypatch.setattr(plugin, 'fetch', lambda key, period: ['AAA-001'] if key == 'dmm_weekly'
+    monkeypatch.setattr(plugin, 'fetch', lambda key, period: ['AAA-001'] if key == 'weekly_hot'
                         else [f'AAA-{i:03}' for i in range(plugin.MIN_ITEMS[key])])
     monkeypatch.setattr(plugin, 'fetch_awarded', lambda path: plugin.fetch('awarded', 'all'))
+    monkeypatch.setattr(plugin, 'fetch_with_selection',
+                        lambda key, period, directory_doc=None: (plugin.fetch(key, period), object()))
+    monkeypatch.setattr(plugin, 'read_directory', lambda: 'directory')
     host = Host(plugin)
-    with pytest.raises(RuntimeError, match='至少 70 个'):
+    with pytest.raises(RuntimeError, match='至少 200 个'):
         host.registration.jobs[0].build_executor({})(host)
-    assert [key for key, _, _ in host.calls] == ['weekly_hot', 'javlibrary', 'awarded']
+    assert [key for key, _, _ in host.calls] == list(plugin.BOARDS)[1:]
 
 
 def test_metadata_probe_failure_preserves_board(plugin, monkeypatch):
     monkeypatch.setattr(plugin, 'fetch', lambda key, period: [f'AAA-{i:03}' for i in range(70)])
+    monkeypatch.setattr(plugin, 'fetch_with_selection',
+                        lambda key, period, directory_doc=None: (plugin.fetch(key, period), object()))
     host = Host(plugin)
     monkeypatch.setattr(host, 'find_by_numbers', lambda numbers: [])
     with pytest.raises(RuntimeError, match='保留旧榜单'):
-        host.registration.jobs[1].build_executor({'board_key': 'dmm_weekly'})(host)
+        host.registration.jobs[1].build_executor({'board_key': 'fanza_monthly'})(host)
     assert host.imports == ['AAA-000', 'AAA-001', 'AAA-017', 'AAA-035', 'AAA-069']
     assert not host.calls
 
 
 def test_removed_board_cannot_be_synced_manually(plugin):
     host = Host(plugin)
-    with pytest.raises(ValueError, match='有效 board_key'):
-        host.registration.jobs[1].build_executor({'board_key': 'ltx'})(host)
+    for key in ('javranking_top250', 'dmm_weekly'):
+        with pytest.raises(ValueError, match='有效 board_key'):
+            host.registration.jobs[1].build_executor({'board_key': key})(host)
     assert not host.calls
 
 
@@ -126,15 +155,17 @@ def test_awarded_cache(plugin, monkeypatch, tmp_path):
 def test_later_probe_succeeds(plugin, monkeypatch):
     host = Host(plugin)
     monkeypatch.setattr(host, 'find_by_numbers', lambda ns: [])
-    monkeypatch.setattr(plugin, 'fetch', lambda k, p: [f'AAA-{i:03}' for i in range(70)])
+    numbers = [f'AAA-{i:03}' for i in range(plugin.MIN_ITEMS['weekly_hot'])]
+    monkeypatch.setattr(plugin, 'fetch', lambda k, p: numbers)
     def probe(n):
         host.imports.append(n)
         if n.endswith('000'):
             raise RuntimeError('first title missing')
         return object()
     monkeypatch.setattr(host, 'import_movie_by_number', probe)
-    result = host.registration.jobs[1].build_executor({'board_key':'dmm_weekly'})(host)
-    assert result['stored_items'] == 70 and host.imports == ['AAA-000','AAA-001']
+    result = host.registration.jobs[1].build_executor({'board_key':'weekly_hot'})(host)
+    assert result['stored_items'] == len(numbers) and host.imports == ['AAA-000','AAA-001']
+    assert host.calls == [('weekly_hot', 'all', numbers)]
 
 
 def test_unwritable_cache(plugin, monkeypatch, tmp_path, caplog):

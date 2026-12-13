@@ -14,7 +14,7 @@ from src.plugins import (
 )
 from src.scheduler.contracts import JobDefinition
 
-from .source import BOARDS, MIN_ITEMS, fetch, fetch_awarded
+from .source import BOARDS, MIN_ITEMS, fetch, fetch_awarded, fetch_with_selection, read_directory
 
 M = json.loads(Path(__file__).with_name('manifest.json').read_text('utf-8'))
 SOURCE = 'javranking_cc'
@@ -37,11 +37,23 @@ def register(context):
     # Keep this run's validated list isolated from other threads and runs.
     snapshot = ContextVar('javranking_snapshot', default=None)
 
-    def fetch_checked(key, period):
+    def fetch_checked_with_selection(key, period, round_cache=None):
         current = snapshot.get()
-        if current is not None and current[:2] == (key, period):
-            return list(current[2])
-        if key == 'awarded':
+        if (current is not None and current['key'] == key
+                and current['period'] == period):
+            return list(current['numbers']), current['selection']
+        if round_cache is not None and (key, period) in round_cache:
+            cached = round_cache[(key, period)]
+            return list(cached['numbers']), cached['selection']
+        selection = None
+        if key in ('javlibrary_monthly', 'fanza_monthly', 'javdb_censored_monthly'):
+            directory_doc = None
+            if round_cache is not None:
+                if 'directory_doc' not in round_cache:
+                    round_cache['directory_doc'] = read_directory()
+                directory_doc = round_cache['directory_doc']
+            numbers, selection = fetch_with_selection(key, period, directory_doc=directory_doc)
+        elif key == 'awarded':
             try:
                 cache_path = context.data_dir / 'awarded-numbers.json'
             except OSError as exc:
@@ -58,13 +70,24 @@ def register(context):
                 f'{BOARDS[key][0]} 仅抓到 {len(numbers)} 个番号（至少 {minimum} 个），拒绝覆盖已有榜单'
             )
 
+        if round_cache is not None:
+            round_cache[(key, period)] = {
+                'key': key,
+                'period': period,
+                'numbers': tuple(numbers),
+                'selection': selection,
+            }
+        return numbers, selection
+
+    def fetch_checked(key, period):
+        numbers, _ = fetch_checked_with_selection(key, period)
         return numbers
 
-    def sync_one(reporter, params):
+    def sync_one(reporter, params, round_cache=None):
         key = SingleBoard.model_validate(params).board_key
         period = 'all'
         reporter.emit(text='抓取 ' + BOARDS[key][0])
-        numbers = fetch_checked(key, period)
+        numbers, selection = fetch_checked_with_selection(key, period, round_cache)
 
         # Avoid replacing existing rankings if none of the candidates can resolve.
         probes = list(dict.fromkeys(numbers[i] for i in
@@ -84,19 +107,27 @@ def register(context):
                 raise RuntimeError('候选影片均未解析，保留旧榜单；检查元数据源：' + ', '.join(failures))
 
         # Sakura 客户端对每个榜单都会携带 period；固定榜统一使用 all。
-        token = snapshot.set((key, period, tuple(numbers)))
+        token = snapshot.set({
+            'key': key,
+            'period': period,
+            'numbers': tuple(numbers),
+            'selection': selection,
+        })
         try:
             result = context.sync_ranking_board(SOURCE, key, period=period)
         finally:
             snapshot.reset(token)
         reporter.emit(text=str(result))
+        if selection is not None:
+            reporter.emit(text=f'实际榜单选择: {selection}')
         return result
 
     def sync_all(reporter, params):
         results, errors = {}, []
+        round_cache = {}
         for key in BOARDS:
             try:
-                results[key] = sync_one(reporter, {'board_key': key})
+                results[key] = sync_one(reporter, {'board_key': key}, round_cache)
             except Exception as exc:
                 errors.append(f'{key}: {exc}')
         if errors:
@@ -112,8 +143,8 @@ def register(context):
         host_api_version=M['host_api_version'], display_name=M['display_name'],
         extensions=(PluginExtension(key=RANKING_SOURCE_EXTENSION_KEY, data=source),),
         jobs=(JobDefinition(task_key='javranking_weekly', log_name='javranking-weekly',
-                cli_name='javranking-weekly', cli_help='同步 JavRanking 全部四个榜单',
-                default_cron='20 4 * * 1', handler=sync_all),
+                cli_name='javranking-weekly', cli_help='同步 JavRanking 全部七个榜单',
+                default_cron='20 4 * * *', handler=sync_all),
               JobDefinition(task_key='javranking_board', log_name='javranking-board',
                 cli_name='javranking-board', cli_help='同步 JavRanking 指定榜单',
                 manual_only=True, params_schema=SingleBoard, handler=sync_one)))
