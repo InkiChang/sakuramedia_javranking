@@ -1,15 +1,18 @@
 """Read public ranking metadata, without fetching images or media."""
 import json
 import logging
-import ssl
-from pathlib import Path
 import re
-import time
-from html.parser import HTMLParser
+import ssl
 import shutil
 import subprocess
 import tempfile
+import time
+from dataclasses import dataclass
+from datetime import date
+from html.parser import HTMLParser
+from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -17,25 +20,154 @@ SITE = 'https://javranking.cc/zh-hans/'
 BASE = SITE + 'rankings/'
 AWARDED = 'most-awarded-videos'
 TOP_COUNT = 100
+DIRECTORY_URL = BASE + 'index.md'
 AWARDED_LINK = re.compile(r'^- \[.+\]\(' + re.escape(SITE) + r'videos/([0-9]{1,12})/\)\s*$')
 AWARDED_CODE = re.compile(r'[A-Z0-9][A-Z0-9._+ -]{0,63}')
 LIMIT = 2 * 1024 * 1024
 UA = 'SakuraMedia-JavRanking/1.0'
-# Conservative lower bounds based on the public catalogue. These fail closed on
-# a partial response while allowing DMM boards (which are shorter than TOP250).
+
+# These bounds are deliberately per board: a short response is a failed
+# update, while the public boards do not all have the same catalogue size.
 MIN_ITEMS = {
-    'dmm_weekly': 70,
     'weekly_hot': 200,
+    'javlibrary_monthly': 80,
+    'fanza_monthly': 70,
+    'javdb_censored_monthly': 50,
+    'awarded': 100,
     'javlibrary': 200,
-    'awarded': TOP_COUNT,
+    'javdb_top250': 200,
 }
-# Local declarations: registration and UI discovery never depend on the network.
+
+# Registration and UI discovery never depend on the network.  Dict insertion
+# order is the public order of the seven boards.
 BOARDS = {
-    'dmm_weekly': ('DMM 本周热销', 'dmm-weekly'),
     'weekly_hot': ('JavRanking 本周热播', 'javranking-hottest-top250-weekly'),
+    'javlibrary_monthly': ('JavLibrary 月度 TOP100', 'javlibrary-monthly'),
+    'fanza_monthly': ('FANZA 月榜', 'dmm-monthly'),
+    'javdb_censored_monthly': ('JavDB 有码月榜', 'javdb-censored-monthly'),
+    'awarded': ('全站神作总榜 TOP100', AWARDED),
     'javlibrary': ('JavLibrary TOP250', 'javlibrary-top250'),
-    'awarded': ('全站神作总榜 TOP 100', AWARDED),
+    'javdb_top250': ('JavDB TOP250 总榜', 'javdb-top250'),
 }
+
+MONTHLY_BOARDS = {
+    'javlibrary_monthly': 'javlibrary-monthly',
+    'fanza_monthly': 'dmm-monthly',
+    'javdb_censored_monthly': 'javdb-censored-monthly',
+}
+_MONTHLY_SLUG = re.compile(r'^(javlibrary-monthly|dmm-monthly|javdb-censored-monthly)-(\d{4})-(\d{2})$')
+_MARKDOWN_LINK = re.compile(r'\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
+_CANONICAL_DIRECTORY = re.compile(r'^Canonical(?: HTML)?:\s*(\S+)\s*$')
+
+
+@dataclass(frozen=True)
+class BoardSelection:
+    board_key: str
+    slug: str
+    period: str = 'all'
+
+
+def _canonical_directory_urls():
+    """Return directory URLs accepted in a generated ranking index."""
+    return {BASE, BASE + 'index.md', BASE + 'index.html'}
+
+
+def _normalise_directory_link(raw):
+    """Convert one safe Markdown ranking link into a site-relative path."""
+    link = raw.strip().strip('<>')
+    parsed = urlsplit(link)
+    if parsed.scheme or parsed.netloc:
+        if parsed.scheme != 'https' or parsed.netloc != urlsplit(SITE).netloc:
+            return None
+        path = parsed.path
+    else:
+        path = link.split('#', 1)[0].split('?', 1)[0]
+        if path.startswith('./'):
+            path = path[2:]
+        if path.startswith('/'):
+            expected = urlsplit(BASE).path
+            if not path.startswith(expected):
+                return None
+            path = path[len(expected):]
+    prefix = urlsplit(BASE).path
+    if parsed.scheme or parsed.netloc:
+        if not path.startswith(prefix):
+            return None
+        path = path[len(prefix):]
+    path = path.strip('/')
+    if path.endswith('.md'):
+        path = path[:-3]
+    return path if '/' not in path and path else None
+
+
+def _directory_has_canonical(doc):
+    for line in doc.splitlines():
+        match = _CANONICAL_DIRECTORY.fullmatch(line.strip())
+        if not match:
+            continue
+        canonical = match.group(1).rstrip('/') + '/'
+        if canonical in _canonical_directory_urls():
+            return True
+    return False
+
+
+def _today_period(today=None):
+    today = today or date.today()
+    return today.year, today.month
+
+
+def _period_is_valid(year, month, today=None):
+    if not 2000 <= year <= 9999 or not 1 <= month <= 12:
+        return False
+    current_year, current_month = _today_period(today)
+    return (year, month) <= (current_year, current_month)
+
+
+def resolve_monthly_slug(board_key, directory_doc, period=None, today=None):
+    """Resolve a monthly board to the newest published ``(slug, period)``.
+
+    ``directory_doc`` must be the canonical rankings directory.  A caller may
+    pass ``period`` to request a published month explicitly; the directory is
+    still authoritative, so an absent or malformed month fails closed.
+    """
+    if board_key not in MONTHLY_BOARDS:
+        raise ValueError(f'{board_key}: 不是动态月榜')
+    if not isinstance(directory_doc, str) or not _directory_has_canonical(directory_doc):
+        raise ValueError('未收到排行榜目录的 canonical 页面')
+
+    expected_prefix = MONTHLY_BOARDS[board_key]
+    candidates = set()
+    for match in _MARKDOWN_LINK.finditer(directory_doc):
+        slug = _normalise_directory_link(match.group(1))
+        if slug is None:
+            continue
+        parsed = _MONTHLY_SLUG.fullmatch(slug)
+        if parsed and parsed.group(1) == expected_prefix:
+            year, month = int(parsed.group(2)), int(parsed.group(3))
+            if _period_is_valid(year, month, today):
+                candidates.add((year, month, slug))
+
+    if period is not None and period != '':
+        if not re.fullmatch(r'\d{4}-\d{2}', period):
+            raise ValueError(f'{board_key}: 非法月份 {period!r}')
+        wanted = tuple(map(int, period.split('-')))
+        selected = [candidate for candidate in candidates if candidate[:2] == wanted]
+        if not selected:
+            raise ValueError(f'{board_key}: 目录没有已发布月份 {period}')
+    else:
+        selected = list(candidates)
+    if not selected:
+        raise ValueError(f'{board_key}: 目录没有有效的已发布月份')
+    year, month, slug = max(selected)
+    return slug, f'{year:04d}-{month:02d}'
+
+
+def read_directory():
+    """Read and return the canonical ranking directory Markdown document."""
+    directory_doc = download(DIRECTORY_URL, 'text/markdown')
+    if not _directory_has_canonical(directory_doc):
+        raise ValueError('未收到排行榜目录的 canonical 页面')
+    return directory_doc
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -103,8 +235,8 @@ def _download_once(url, accept):
             raw = b''.join(chunks)
         else:
             req = Request(url, headers={'User-Agent': UA, 'Accept': accept})
-            with build_opener(NoRedirect()).open(req, timeout=25) as r:
-                raw = r.read(LIMIT + 1)
+            with build_opener(NoRedirect()).open(req, timeout=25) as response:
+                raw = response.read(LIMIT + 1)
         if len(raw) > LIMIT:
             raise ValueError('响应过大')
         return raw.decode('utf-8-sig')
@@ -216,6 +348,31 @@ def fetch_awarded(cache_path):
     return numbers
 
 
+def fetch_with_selection(board_key, period=''):
+    """Fetch a board and return ``(numbers, selection)``.
+
+    The separate selection object lets a caller persist the actual monthly
+    slug/period while ``fetch`` remains the stable list-returning API.
+    """
+    try:
+        _, configured_slug = BOARDS[board_key]
+    except KeyError as exc:
+        raise ValueError(f'未知榜单 board_key: {board_key}') from exc
+    if board_key in MONTHLY_BOARDS:
+        directory_doc = read_directory()
+        requested_period = period if period not in ('', 'all') else None
+        slug, selected_period = resolve_monthly_slug(board_key, directory_doc, period=requested_period)
+    else:
+        slug, selected_period = configured_slug, 'all'
+        if period not in ('', 'all'):
+            raise ValueError(f'{board_key}: 固定榜单只支持 period=all')
+    numbers = parse_table(download(BASE + slug + '.md', 'text/markdown'), slug)
+    minimum = MIN_ITEMS[board_key]
+    if len(numbers) < minimum:
+        raise ValueError(f'{BOARDS[board_key][0]} 仅抓到 {len(numbers)} 个番号（至少 {minimum} 个）')
+    return numbers, BoardSelection(board_key, slug, selected_period)
+
+
 def fetch(board_key, period=''):
-    _, slug = BOARDS[board_key]
-    return parse_table(download(BASE + slug + '.md', 'text/markdown'), slug)
+    """Fetch and validate one board, returning its complete ranked numbers."""
+    return fetch_with_selection(board_key, period)[0]
