@@ -6,6 +6,7 @@ on:
       - main
       - "release/**"
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,3 +31,16 @@ jobs:
 
       - name: Run offline regression tests
         run: python -m unittest discover -s tests_javranking -v
+
+      - name: Build and verify installer ZIP
+        run: python build.py
+
+      - name: Upload verified installer package
+        uses: actions/upload-artifact@v4
+        with:
+          name: sakuramedia_javranking-2.1.1
+          path: |
+            dist/sakuramedia_javranking-2.1.1.zip
+            dist/sakuramedia_javranking-2.1.1.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
