@@ -1,3 +1,7 @@
-from .plugin import register
+from .settings import Settings, BuiltinBoardSettings, CustomBoard
 
-__all__ = ['register']
+def register(context):
+    from .plugin import register as _register
+    return _register(context)
+
+__all__=['register','Settings','BuiltinBoardSettings','CustomBoard']

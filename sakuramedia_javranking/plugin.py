@@ -1,150 +1,256 @@
-import json
+import json,logging
 from contextvars import ContextVar
-import logging
 from functools import partial
 from pathlib import Path
-
-from pydantic import BaseModel, ConfigDict, field_validator
-from src.plugins import (
-    PluginExtension,
-    PluginRankingBoard,
-    PluginRankingSource,
-    PluginRegistration,
-    RANKING_SOURCE_EXTENSION_KEY,
-)
+from pydantic import BaseModel,ConfigDict,Field,field_validator
+from src.plugins import PluginExtension,PluginRankingBoard,PluginRankingSource,PluginRegistration,RANKING_SOURCE_EXTENSION_KEY
 from src.scheduler.contracts import JobDefinition
+from .source import BOARDS,MIN_ITEMS,MONTHLY_BOARDS,fetch_builtin,fetch_custom,read_directory,parse_javdb_top250_years,list_monthly_periods
+from .settings import Settings
 
-from .source import BOARDS, MIN_ITEMS, fetch, fetch_awarded, fetch_with_selection, read_directory
-
-M = json.loads(Path(__file__).with_name('manifest.json').read_text('utf-8'))
-SOURCE = 'javranking_cc'
-
-
-class SingleBoard(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    board_key: str
-
-    @field_validator('board_key')
-    @classmethod
-    def known_board(cls, key):
-        if key not in BOARDS:
-            raise ValueError('有效 board_key: ' + ', '.join(BOARDS))
-        return key
-
+M=json.loads(Path(__file__).with_name('manifest.json').read_text('utf-8'))
+SOURCE='javranking_cc'
 
 def register(context):
-    # The SDK synchronously invokes the registered fetch callback from sync_ranking_board.
-    # Keep this run's validated list isolated from other threads and runs.
-    snapshot = ContextVar('javranking_snapshot', default=None)
+    settings=Settings.model_validate(dict(context.settings))
+    def tr(key, default, **params):
+        return context.i18n.t(key, default=default, **params)
+    board_names_i18n={
+        'weekly_hot': {'zh-CN':'JavRanking 本周热播','en':'JavRanking Weekly Hot'},
+        'javlibrary_monthly': {'zh-CN':'JavLibrary 月度 TOP100','en':'JavLibrary Monthly TOP100'},
+        'fanza_monthly': {'zh-CN':'FANZA 月榜','en':'FANZA Monthly Ranking'},
+        'javdb_censored_monthly': {'zh-CN':'JavDB 有码月榜','en':'JavDB Censored Monthly Ranking'},
+        'awarded': {'zh-CN':'全站神作总榜 TOP100','en':'All-time Awarded TOP100'},
+        'javlibrary': {'zh-CN':'JavLibrary TOP250','en':'JavLibrary TOP250'},
+        'javdb_top250': {'zh-CN':'JavDB TOP250 总榜','en':'JavDB TOP250 Overall'},
+    }
+    custom=settings.custom_boards()
+    custom_map={b.key:b.model_dump() for b in custom}
+    all_names={k:v[0] for k,v in BOARDS.items()}
+    all_names.update({b.key:b.name for b in custom})
+    def board_label(key):
+        return tr(f'board.{key}', all_names[key])
+    enabled={k:getattr(settings.builtin_boards,k) for k in BOARDS}
+    enabled.update({b.key:b.enabled for b in custom})
+    enabled_years=settings.enabled_javdb_years()
+    periods_cache=context.data_dir/'javranking-periods.json'
 
-    def fetch_checked_with_selection(key, period, round_cache=None):
-        current = snapshot.get()
-        if (current is not None and current['key'] == key
-                and current['period'] == period):
-            return list(current['numbers']), current['selection']
-        if round_cache is not None and (key, period) in round_cache:
-            cached = round_cache[(key, period)]
-            return list(cached['numbers']), cached['selection']
-        selection = None
-        if key in ('javlibrary_monthly', 'fanza_monthly', 'javdb_censored_monthly'):
-            directory_doc = None
-            if round_cache is not None:
-                if 'directory_doc' not in round_cache:
-                    round_cache['directory_doc'] = read_directory()
-                directory_doc = round_cache['directory_doc']
-            numbers, selection = fetch_with_selection(key, period, directory_doc=directory_doc)
-        elif key == 'awarded':
-            try:
-                cache_path = context.data_dir / 'awarded-numbers.json'
-            except OSError as exc:
-                logging.getLogger(__name__).warning('缓存目录不可用，本次仅使用内存：%s', exc)
-                cache_path = None
-            numbers = fetch_awarded(cache_path)
-        else:
-            numbers = fetch(key, period)
-        # Fail closed on a truncated-but-well-formed response before the host
-        # replaces old rows. Site boards have different catalogue sizes.
-        minimum = MIN_ITEMS[key]
-        if len(numbers) < minimum:
-            raise RuntimeError(
-                f'{BOARDS[key][0]} 仅抓到 {len(numbers)} 个番号（至少 {minimum} 个），拒绝覆盖已有榜单'
-            )
+    def load_periods():
+        empty={'years':{'javdb_top250':()},'months':{key:() for key in MONTHLY_BOARDS}}
+        try:
+            raw=json.loads(periods_cache.read_text('utf-8'))
+            years=raw.get('years',{}).get('javdb_top250',[])
+            if not isinstance(years,list) or any(not isinstance(y,str) or len(y)!=4 or not y.isdigit() for y in years):
+                years=[]
+            months_raw=raw.get('months',{})
+            months={}
+            for key in MONTHLY_BOARDS:
+                values=months_raw.get(key,[]) if isinstance(months_raw,dict) else []
+                if isinstance(values,list) and all(isinstance(v,str) and __import__('re').fullmatch(r'20\d{2}-(0[1-9]|1[0-2])',v) for v in values):
+                    months[key]=tuple(sorted(set(values),reverse=True))
+                else:
+                    months[key]=()
+            return {'years':tuple(sorted(set(years),reverse=True)),'months':months}
+        except (OSError,ValueError,TypeError,AttributeError):
+            return empty
 
-        if round_cache is not None:
-            round_cache[(key, period)] = {
-                'key': key,
-                'period': period,
-                'numbers': tuple(numbers),
-                'selection': selection,
-            }
-        return numbers, selection
+    cached_periods=load_periods()
+    discovered_years=list(cached_periods['years'])
+    discovered_months=dict(cached_periods['months'])
 
-    def fetch_checked(key, period):
-        numbers, _ = fetch_checked_with_selection(key, period)
+    def save_periods(years=None,months=None):
+        current=load_periods()
+        merged_years=tuple(sorted(set(current['years']) | set(years if years is not None else discovered_years),reverse=True))
+        merged_months={key:tuple(sorted(set(current['months'].get(key,())) | set((months or {}).get(key,discovered_months.get(key,()))),reverse=True)) for key in MONTHLY_BOARDS}
+        payload={'years':{'javdb_top250':list(merged_years)},'months':{key:list(values) for key,values in merged_months.items()}}
+        periods_cache.parent.mkdir(parents=True,exist_ok=True)
+        tmp=periods_cache.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2)+'\n','utf-8')
+        tmp.replace(periods_cache)
+        discovered_years[:]=merged_years
+        discovered_months.update(merged_months)
+
+    def refresh_monthly_periods(doc):
+        current={key:tuple(list_monthly_periods(prefix,doc).keys()) for key,prefix in MONTHLY_BOARDS.items()}
+        save_periods(months=current)
+        return current
+
+    def refresh_years(doc=None):
+        doc=doc if doc is not None else read_directory()
+        years=parse_javdb_top250_years(doc)
+        save_periods(years=years)
+        return doc
+
+    def year_enabled(period):
+        return period in enabled_years and period in discovered_years
+
+    snapshot=ContextVar('javranking_snapshot',default=None)
+    def fetch_checked(key,period='all'):
+        if key not in enabled or not enabled[key]: raise RuntimeError(tr('runtime.error.board_disabled','Board {board} is disabled',board=key))
+        if key=='javdb_top250' and period!='all' and not year_enabled(str(period)):
+            raise RuntimeError(tr('runtime.error.javdb_year_unavailable','JavDB TOP250 year {year} is disabled or has not been discovered',year=period))
+        snap=snapshot.get()
+        if snap and snap['key']==key and snap['period']==period: return list(snap['numbers'])
+        try:
+            if key in custom_map: numbers,_=fetch_custom(custom_map[key])
+            else: numbers,_=fetch_builtin(key,period,cache_path=context.data_dir/'awarded-numbers.json' if key=='awarded' else None)
+        except Exception as exc:
+            raise RuntimeError(tr('runtime.error.source_fetch_failed','Failed to fetch {board} from JavRanking: {detail}',board=board_label(key),detail=str(exc))) from exc
+        minimum=custom_map[key]['min_items'] if key in custom_map else MIN_ITEMS[key]
+        if len(numbers)<minimum:
+            raise RuntimeError(tr('runtime.error.too_few_items','{board} returned only {count} items; at least {minimum} are required. The existing ranking was kept.',board=board_label(key),count=len(numbers),minimum=minimum))
         return numbers
 
-    def sync_one(reporter, params, round_cache=None):
-        key = SingleBoard.model_validate(params).board_key
-        period = 'all'
-        reporter.emit(text='抓取 ' + BOARDS[key][0])
-        numbers, selection = fetch_checked_with_selection(key, period, round_cache)
+    def should_fetch_javdb(period,has_items):
+        if not enabled.get('javdb_top250',False): return False
+        if period=='all': return True
+        return year_enabled(str(period))
 
-        # Avoid replacing existing rankings if none of the candidates can resolve.
-        probes = list(dict.fromkeys(numbers[i] for i in
-                      (0, 1, len(numbers) // 4, len(numbers) // 2, len(numbers) - 1)))
-        if not context.movies.find_by_numbers(probes):
-            failures = []
-            for number in probes:
-                try:
-                    context.import_movie_by_number(number)
-                except PermissionError as exc:
-                    raise RuntimeError('元数据源目录权限不足，保留旧榜单') from exc
-                except Exception as exc:
-                    failures.append(f'{number}: {type(exc).__name__}')
-                else:
-                    break
-            else:
-                raise RuntimeError('候选影片均未解析，保留旧榜单；检查元数据源：' + ', '.join(failures))
-
-        # Sakura 客户端对每个榜单都会携带 period；固定榜统一使用 all。
-        token = snapshot.set({
-            'key': key,
-            'period': period,
-            'numbers': tuple(numbers),
-            'selection': selection,
-        })
+    def sync_one(reporter,params,round_cache=None):
+        key=params.get('board_key') if isinstance(params,dict) else getattr(params,'board_key',None)
+        period=params.get('period','auto') if isinstance(params,dict) else getattr(params,'period','auto')
+        period=str(period or 'auto').strip().lower()
+        if key not in all_names: raise ValueError(tr('runtime.error.unknown_board','Unknown board_key. Valid values: {keys}',keys=', '.join(all_names)))
+        if not enabled[key]: raise ValueError(tr('runtime.error.board_disabled','Board {board} is disabled',board=board_label(key)))
+        if period=='auto':
+            if key in custom_map: period=custom_map[key]['period']
+            elif key in MONTHLY_BOARDS:
+                months=discovered_months.get(key,())
+                if not months: raise ValueError(tr('runtime.error.monthly_period_unknown','{board} has no discovered YYYY-MM period yet',board=board_label(key)))
+                period=months[0]
+            elif key=='weekly_hot': period='weekly'
+            else: period='all'
+        if key in custom_map and period!=custom_map[key]['period']:
+            raise ValueError(tr('runtime.error.custom_period','Custom board {board} only supports period {period}',board=board_label(key),period=custom_map[key]['period']))
+        if key not in custom_map and key not in MONTHLY_BOARDS and key not in ('javdb_top250','weekly_hot') and period!='all': raise ValueError(tr('runtime.error.all_only','This board only supports the all period'))
+        if key=='weekly_hot' and period!='weekly': raise ValueError(tr('runtime.error.weekly_only','Weekly Hot only supports the weekly period'))
+        if key in MONTHLY_BOARDS and period not in discovered_months.get(key,()):
+            raise ValueError(tr('runtime.error.monthly_period_unknown','{board} has not discovered period {period}; monthly boards only accept discovered YYYY-MM periods',board=board_label(key),period=period))
+        if key=='javdb_top250' and period!='all' and not year_enabled(period):
+            raise ValueError(tr('runtime.error.javdb_year_unavailable','JavDB TOP250 year {year} is disabled or has not been discovered',year=period))
+        reporter.emit(text=tr('runtime.status.fetching','Fetching {board}{period_suffix}',board=board_label(key),period_suffix=(' '+period if period!='all' else '')))
+        directory_doc=None
+        is_monthly=(custom_map[key].get('monthly_prefix') is not None) if key in custom_map else key in ('javlibrary_monthly','fanza_monthly','javdb_censored_monthly')
+        if is_monthly and round_cache is not None:
+            if 'directory_doc' not in round_cache: round_cache['directory_doc']=read_directory()
+            directory_doc=round_cache['directory_doc']
         try:
-            result = context.sync_ranking_board(SOURCE, key, period=period)
-        finally:
-            snapshot.reset(token)
+            if key in custom_map: numbers,selection=fetch_custom(custom_map[key],directory_doc=directory_doc)
+            else:
+                numbers,selection=fetch_builtin(key,period,directory_doc=directory_doc,cache_path=context.data_dir/'awarded-numbers.json' if key=='awarded' else None)
+        except Exception as exc:
+            raise RuntimeError(tr('runtime.error.source_fetch_failed','Failed to fetch {board} from JavRanking: {detail}',board=board_label(key),detail=str(exc))) from exc
+        actual_period=selection.period
+        if key in MONTHLY_BOARDS and actual_period!=period:
+            period=actual_period
+        probes=list(dict.fromkeys(numbers[i] for i in (0,1,len(numbers)//4,len(numbers)//2,len(numbers)-1)))
+        if not context.movies.find_by_numbers(probes):
+            failures=[]
+            for number in probes:
+                try: context.import_movie_by_number(number)
+                except PermissionError as exc: raise RuntimeError('元数据源目录权限不足，保留旧榜单') from exc
+                except Exception as exc: failures.append(f'{number}: {type(exc).__name__}')
+                else: break
+            else: raise RuntimeError('候选影片均未解析，保留旧榜单；检查元数据源：'+', '.join(failures))
+        token=snapshot.set({'key':key,'period':period,'numbers':tuple(numbers)})
+        def on_board_progress(event):
+            if not isinstance(event,dict):
+                return
+            reporter.emit(
+                current=event.get('current'),
+                total=event.get('total'),
+                text=event.get('text'),
+                summary_patch=event.get('summary_patch'),
+                force=bool(event.get('force',False)),
+            )
+        try: result=context.sync_ranking_board(SOURCE,key,period=period,progress_callback=on_board_progress)
+        finally: snapshot.reset(token)
         reporter.emit(text=str(result))
-        if selection is not None:
-            reporter.emit(text=f'实际榜单选择: {selection}')
+        if selection.period!=period: reporter.emit(text=tr('runtime.status.actual_period','Selected source period: {period}',period=selection.period))
         return result
 
-    def sync_all(reporter, params):
-        results, errors = {}, []
-        round_cache = {}
-        for key in BOARDS:
+    def sync_all(reporter,params):
+        results={}; errors=[]; round_cache={}
+        try:
+            directory_doc=read_directory()
+            refresh_monthly_periods(directory_doc)
+            refresh_years(directory_doc)
+            round_cache['directory_doc']=directory_doc
+            reporter.emit(text=tr('runtime.status.directory_updated','JavRanking: discovered {year_count} JavDB TOP250 years; monthly periods refreshed',year_count=len(discovered_years)))
+        except Exception as exc:
+            errors.append(tr('runtime.error.directory_refresh','Failed to refresh ranking directory; continue using local cache: {error}',error=str(exc)))
+            reporter.emit(text=errors[-1])
+        targets=[]
+        for key in all_names:
+            if not enabled[key]: continue
+            if key in MONTHLY_BOARDS:
+                months=discovered_months.get(key,())
+                if not months:
+                    errors.append(f'{key}: 没有可用的月榜周期')
+                    continue
+                targets.append((key,months[0]))
+            else:
+                targets.append((key,custom_map[key]['period'] if key in custom_map else ('weekly' if key=='weekly_hot' else 'all'))) 
+            if key=='javdb_top250':
+                targets.extend((key,year) for year in discovered_years if year in enabled_years)
+        total=len(targets)
+        def report_progress(current,text):
+            if total:
+                reporter.emit(current=current,total=total,text=text,force=True)
+        if total: report_progress(0,tr('runtime.status.sync_preparing','JavRanking: preparing to sync {total} enabled board periods',total=total))
+        for index,(key,period) in enumerate(targets,1):
             try:
-                results[key] = sync_one(reporter, {'board_key': key}, round_cache)
+                results[f'{key}:{period}']=sync_one(reporter,{'board_key':key,'period':period},round_cache)
             except Exception as exc:
-                errors.append(f'{key}: {exc}')
-        if errors:
-            raise RuntimeError('; '.join(errors))
+                errors.append(f'{key}/{period}: {exc}')
+            finally:
+                report_progress(index,tr('runtime.status.sync_progress','JavRanking: processed {current}/{total} · {board} {period} (failures: {failures})',current=index,total=total,board=board_label(key),period=period,failures=len(errors)))
+        if errors: raise RuntimeError('; '.join(errors))
         return results
 
-    boards = tuple(PluginRankingBoard(
-        key=k, name=name, supported_periods=('all',), default_period='all',
-        fetch_numbers=partial(fetch_checked, k),
-    ) for k, (name, _) in BOARDS.items())
-    source = PluginRankingSource(source_key=SOURCE, name='JavRanking', boards=boards)
-    return PluginRegistration(plugin_id=M['plugin_id'], version=M['version'],
-        host_api_version=M['host_api_version'], display_name=M['display_name'],
-        extensions=(PluginExtension(key=RANKING_SOURCE_EXTENSION_KEY, data=source),),
-        jobs=(JobDefinition(task_key='javranking_weekly', log_name='javranking-weekly',
-                cli_name='javranking-weekly', cli_help='同步 JavRanking 全部七个榜单',
-                default_cron='20 4 * * *', handler=sync_all),
-              JobDefinition(task_key='javranking_board', log_name='javranking-board',
-                cli_name='javranking-board', cli_help='同步 JavRanking 指定榜单',
-                manual_only=True, params_schema=SingleBoard, handler=sync_one)))
+    def supported_javdb_periods():
+        return tuple(['all',*discovered_years])
+
+    def supported_monthly_periods(key):
+        return tuple(discovered_months.get(key,()))
+
+    boards=[]
+    for key,(name,_) in BOARDS.items():
+        if key=='javdb_top250':
+            boards.append(PluginRankingBoard(key=key,name=name,default_period='all',supported_periods_provider=supported_javdb_periods,should_fetch=should_fetch_javdb,fetch_numbers=partial(fetch_checked,key)))
+        elif key=='weekly_hot':
+            boards.append(PluginRankingBoard(key=key,name=name,supported_periods=('weekly',),default_period='weekly',fetch_numbers=partial(fetch_checked,key)))
+        elif key in MONTHLY_BOARDS:
+            monthly_periods=discovered_months.get(key,())
+            default_month=monthly_periods[0] if monthly_periods else None
+            boards.append(PluginRankingBoard(key=key,name=name,default_period=default_month,supported_periods_provider=partial(supported_monthly_periods,key),fetch_numbers=partial(fetch_checked,key)))
+        else:
+            boards.append(PluginRankingBoard(key=key,name=name,supported_periods=('all',),default_period='all',fetch_numbers=partial(fetch_checked,key)))
+    for b in custom:
+        boards.append(PluginRankingBoard(key=b.key,name=b.name,supported_periods=(b.period,),default_period=b.period,fetch_numbers=partial(fetch_checked,b.key)))
+    for board in boards:
+        if board.key in board_names_i18n:
+            board.name_i18n=board_names_i18n[board.key]
+    source=PluginRankingSource(source_key=SOURCE,name='JavRanking',name_i18n={'zh-CN':'JavRanking','en':'JavRanking'},boards=tuple(boards))
+    allowed=tuple(all_names)
+    class ManualBoard(BaseModel):
+        model_config=ConfigDict(extra='forbid')
+        board_key:str=Field(
+            title='榜单标识',
+            description='选择要同步的榜单，必须填写。示例：weekly_hot、javdb_top250，或已配置的自定义榜单 key。',
+            json_schema_extra={'title_i18n':{'zh-CN':'榜单标识','en':'Board key'},'description_i18n':{'zh-CN':'选择要同步的榜单，必须填写。示例：weekly_hot、javdb_top250，或已配置的自定义榜单 key。','en':'Select the ranking board to synchronize. Required. Examples: weekly_hot, javdb_top250, or a configured custom board key.'}}
+        )
+        period:str=Field(
+            default='auto',
+            title='同步周期',
+            description='留空或填写 auto 时自动选择：月榜取已发现的最新 YYYY-MM，周榜取 weekly，固定榜取 all；JavDB TOP250 可填写已启用年份。',
+            json_schema_extra={'title_i18n':{'zh-CN':'同步周期','en':'Sync period'},'description_i18n':{'zh-CN':'留空或填写 auto 时自动选择：月榜取已发现的最新 YYYY-MM，周榜取 weekly，固定榜取 all；JavDB TOP250 可填写已启用年份。','en':'Leave blank or use auto to select the latest discovered YYYY-MM for monthly boards, weekly for Weekly Hot, and all for fixed boards. For JavDB TOP250, enter an enabled year when needed.'}}
+        )
+        @field_validator('board_key')
+        @classmethod
+        def valid(cls,v):
+            if v not in allowed: raise ValueError(tr('runtime.error.unknown_board','Unknown board_key. Valid values: {keys}',keys=', '.join(allowed)))
+            return v
+    return PluginRegistration(plugin_id=M['plugin_id'],version=M['version'],host_api_version=M['host_api_version'],display_name=M['display_name'],display_name_i18n={'zh-CN':'JavRanking 影片排行榜','en':'JavRanking Movie Rankings'},extensions=(PluginExtension(key=RANKING_SOURCE_EXTENSION_KEY,data=source),),jobs=(
+      JobDefinition(task_key='javranking_weekly',log_name='javranking-weekly',cli_name='javranking-weekly',cli_help='同步已启用的 JavRanking 榜单',cli_help_i18n={'zh-CN':'同步已启用的 JavRanking 榜单','en':'Sync all enabled JavRanking boards'},default_cron='20 4 * * *' if settings.auto_sync_enabled else None,manual_only=not settings.auto_sync_enabled,handler=sync_all),
+      JobDefinition(task_key='javranking_board',log_name='javranking-board',cli_name='javranking-board',cli_help='同步指定 JavRanking 榜单及周期',cli_help_i18n={'zh-CN':'同步指定 JavRanking 榜单及周期','en':'Sync a selected JavRanking board and period'},manual_only=True,params_schema=ManualBoard,handler=sync_one)))
