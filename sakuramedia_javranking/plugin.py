@@ -5,7 +5,7 @@ from pathlib import Path
 from pydantic import BaseModel,ConfigDict,Field,field_validator
 from src.plugins import PluginExtension,PluginRankingBoard,PluginRankingSource,PluginRegistration,RANKING_SOURCE_EXTENSION_KEY
 from src.scheduler.contracts import JobDefinition
-from .source import BOARDS,MIN_ITEMS,MONTHLY_BOARDS,fetch_builtin,fetch_custom,read_directory,parse_javdb_top250_years,list_monthly_periods
+from .source import BOARDS,MIN_ITEMS,MONTHLY_BOARDS,fetch_builtin,fetch_custom,read_directory,parse_javdb_top250_years,list_monthly_periods,load_period_cache
 from .settings import Settings
 
 M=json.loads(Path(__file__).with_name('manifest.json').read_text('utf-8'))
@@ -36,23 +36,7 @@ def register(context):
     periods_cache=context.data_dir/'javranking-periods.json'
 
     def load_periods():
-        empty={'years':{'javdb_top250':()},'months':{key:() for key in MONTHLY_BOARDS}}
-        try:
-            raw=json.loads(periods_cache.read_text('utf-8'))
-            years=raw.get('years',{}).get('javdb_top250',[])
-            if not isinstance(years,list) or any(not isinstance(y,str) or len(y)!=4 or not y.isdigit() for y in years):
-                years=[]
-            months_raw=raw.get('months',{})
-            months={}
-            for key in MONTHLY_BOARDS:
-                values=months_raw.get(key,[]) if isinstance(months_raw,dict) else []
-                if isinstance(values,list) and all(isinstance(v,str) and __import__('re').fullmatch(r'20\d{2}-(0[1-9]|1[0-2])',v) for v in values):
-                    months[key]=tuple(sorted(set(values),reverse=True))
-                else:
-                    months[key]=()
-            return {'years':tuple(sorted(set(years),reverse=True)),'months':months}
-        except (OSError,ValueError,TypeError,AttributeError):
-            return empty
+        return load_period_cache(periods_cache, MONTHLY_BOARDS)
 
     cached_periods=load_periods()
     discovered_years=list(cached_periods['years'])
