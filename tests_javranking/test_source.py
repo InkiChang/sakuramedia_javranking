@@ -44,6 +44,24 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(cache["years"], ())
         self.assertEqual(cache["months"], {key: () for key in source.MONTHLY_BOARDS})
 
+    def test_valid_period_cache_restores_discovered_months(self):
+        payload = {
+            "years": {"javdb_top250": ["2025", "2024"]},
+            "months": {
+                "javlibrary_monthly": ["2026-12", "2026-11"],
+                "fanza_monthly": ["2026-12"],
+                "javdb_censored_monthly": ["2026-10"],
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "periods.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            cache = source.load_period_cache(path, source.MONTHLY_BOARDS)
+        self.assertEqual(cache["years"], ("2025", "2024"))
+        self.assertEqual(cache["months"]["javlibrary_monthly"], ("2026-12", "2026-11"))
+        self.assertEqual(cache["months"]["fanza_monthly"], ("2026-12",))
+        self.assertEqual(cache["months"]["javdb_censored_monthly"], ("2026-10",))
+
     def test_monthly_periods_are_discovered_and_sorted(self):
         doc = directory("javlibrary-monthly-2026-09", "javlibrary-monthly-2026-11",
                         "javlibrary-monthly-2026-12", "javlibrary-monthly-2027-01",
