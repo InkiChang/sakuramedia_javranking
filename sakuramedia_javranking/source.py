@@ -197,6 +197,28 @@ def parse_javdb_top250_years(doc,today=None):
     return tuple(sorted(years,reverse=True))
 
 
+
+def load_period_cache(path, monthly_board_keys):
+    """Load discovered ranking periods; return a consistently shaped empty cache on failure."""
+    empty={'years':(), 'months':{key:() for key in monthly_board_keys}}
+    try:
+        raw=json.loads(Path(path).read_text('utf-8'))
+        years=raw.get('years',{}).get('javdb_top250',[])
+        if not isinstance(years,list) or any(not isinstance(y,str) or len(y)!=4 or not y.isdigit() for y in years):
+            years=[]
+        months_raw=raw.get('months',{})
+        months={}
+        for key in monthly_board_keys:
+            values=months_raw.get(key,[]) if isinstance(months_raw,dict) else []
+            if isinstance(values,list) and all(isinstance(v,str) and re.fullmatch(r'20\\d{2}-(0[1-9]|1[0-2])',v) for v in values):
+                months[key]=tuple(sorted(set(values),reverse=True))
+            else:
+                months[key]=()
+        return {'years':tuple(sorted(set(years),reverse=True)),'months':months}
+    except (OSError,ValueError,TypeError,AttributeError):
+        return empty
+
+
 def fetch_builtin(key,period='all',directory_doc=None,cache_path=None):
     if key not in BOARDS: raise ValueError(f'未知内置榜单：{key}')
     if key=='awarded': numbers=fetch_awarded(cache_path); slug=AWARDED; selected='all'
