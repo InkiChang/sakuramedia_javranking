@@ -2,6 +2,7 @@
 import importlib.util
 import sys
 import unittest
+import tempfile
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -28,6 +29,21 @@ def markdown_table(slug, codes):
 
 
 class SourceTests(unittest.TestCase):
+    def test_missing_period_cache_returns_consistent_empty_shape(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = source.load_period_cache(Path(temp) / "missing.json", source.MONTHLY_BOARDS)
+        self.assertEqual(cache["years"], ())
+        self.assertEqual(cache["months"], {key: () for key in source.MONTHLY_BOARDS})
+        self.assertNotIn("javdb_top250", cache["years"])
+
+    def test_corrupt_period_cache_returns_consistent_empty_shape(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "periods.json"
+            path.write_text("{invalid", encoding="utf-8")
+            cache = source.load_period_cache(path, source.MONTHLY_BOARDS)
+        self.assertEqual(cache["years"], ())
+        self.assertEqual(cache["months"], {key: () for key in source.MONTHLY_BOARDS})
+
     def test_monthly_periods_are_discovered_and_sorted(self):
         doc = directory("javlibrary-monthly-2026-09", "javlibrary-monthly-2026-11",
                         "javlibrary-monthly-2026-12", "javlibrary-monthly-2027-01",
