@@ -210,7 +210,7 @@ def load_period_cache(path, monthly_board_keys):
         months={}
         for key in monthly_board_keys:
             values=months_raw.get(key,[]) if isinstance(months_raw,dict) else []
-            if isinstance(values,list) and all(isinstance(v,str) and re.fullmatch(r'20\\d{2}-(0[1-9]|1[0-2])',v) for v in values):
+            if isinstance(values,list) and all(isinstance(v,str) and re.fullmatch(r'20\d{2}-(0[1-9]|1[0-2])',v) for v in values):
                 months[key]=tuple(sorted(set(values),reverse=True))
             else:
                 months[key]=()
