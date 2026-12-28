@@ -18,6 +18,11 @@ class ManifestTests(unittest.TestCase):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_all_javdb_year_switches_default_to_disabled(self):
+        years = json.loads(Settings().javdb_top250_years_json)
+        self.assertEqual(set(years), {str(year) for year in range(2008, 2026)})
+        self.assertTrue(all(value is False for value in years.values()))
+
     def test_default_custom_board_is_ltx(self):
         boards = Settings().custom_boards()
         self.assertEqual(len(boards), 1)
