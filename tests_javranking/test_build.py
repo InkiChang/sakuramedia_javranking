@@ -1,7 +1,5 @@
 """Offline tests for the repository ZIP builder (standard library only)."""
 import hashlib
-import importlib.util
-import sys
 import subprocess
 import sys
 import tempfile
@@ -11,10 +9,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build.py"
-SPEC = importlib.util.spec_from_file_location("javranking_build_under_test", BUILD)
-builder = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = builder
-SPEC.loader.exec_module(builder)
 
 
 class BuildTests(unittest.TestCase):
@@ -36,17 +30,6 @@ class BuildTests(unittest.TestCase):
                     self.assertIn(required, names)
                 self.assertFalse(any(n.startswith("data/") for n in names))
                 self.assertFalse(any(n.startswith("tests") for n in names))
-
-    def test_member_discovery_excludes_runtime_data_directory(self):
-        with tempfile.TemporaryDirectory() as temp:
-            package = Path(temp)
-            (package / "data").mkdir()
-            (package / "data" / "javranking-periods.json").write_text("{}", encoding="utf-8")
-            (package / "plugin.py").write_text("# plugin", encoding="utf-8")
-            (package / "i18n").mkdir()
-            (package / "i18n" / "zh-CN.json").write_text("{}", encoding="utf-8")
-            members = builder.discover_members(package)
-            self.assertEqual(members, ["i18n/zh-CN.json", "plugin.py"])
 
     def test_builder_refuses_to_overwrite_archive(self):
         with tempfile.TemporaryDirectory() as temp:

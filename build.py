@@ -15,7 +15,7 @@ Behaviour:
 - Packages every release file found under sakuramedia_javranking/, so a newly
   added source module or data file is included automatically instead of being
   silently dropped by a hand-maintained list. Local build artifacts
-  (__pycache__, *.pyc/*.pyo/*.pyd, hidden files, editor/OS noise) are skipped.
+  (runtime data/, __pycache__, *.pyc/*.pyo/*.pyd, hidden files, editor/OS noise) are skipped.
 - REQUIRED_MEMBERS is a hard floor: if any of them is missing, the build fails
   before writing an archive.
 - The ZIP root directly contains manifest.json and the other plugin files, as
@@ -47,7 +47,7 @@ REQUIRED_MEMBERS = (
     'README.md', 'LICENSE', 'i18n/zh-CN.json', 'i18n/en.json',
 )
 
-# Local artifacts and editor/OS noise that must never reach the archive.
+# Runtime data, local artifacts, and editor/OS noise that must never reach the archive.
 EXCLUDED_DIRS = frozenset({
     'data', '__pycache__', '.git', '.hg', '.svn', '.mypy_cache', '.pytest_cache',
     '.ruff_cache', '.tox', '.venv', 'node_modules',
