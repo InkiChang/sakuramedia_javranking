@@ -41,12 +41,15 @@ PACKAGE_NAME = 'sakuramedia_javranking'
 PACKAGE = REPO / PACKAGE_NAME
 
 # Files the plugin cannot ship without. Everything else under PACKAGE is added
-# by discovery, but these four must always be present.
-REQUIRED_MEMBERS = ('manifest.json', '__init__.py', 'plugin.py', 'source.py')
+# by discovery, but these core files and assets must always be present.
+REQUIRED_MEMBERS = (
+    'manifest.json', '__init__.py', 'plugin.py', 'source.py', 'settings.py',
+    'README.md', 'LICENSE', 'i18n/zh-CN.json', 'i18n/en.json',
+)
 
 # Local artifacts and editor/OS noise that must never reach the archive.
 EXCLUDED_DIRS = frozenset({
-    '__pycache__', '.git', '.hg', '.svn', '.mypy_cache', '.pytest_cache',
+    'data', '__pycache__', '.git', '.hg', '.svn', '.mypy_cache', '.pytest_cache',
     '.ruff_cache', '.tox', '.venv', 'node_modules',
 })
 EXCLUDED_SUFFIXES = frozenset({'.pyc', '.pyo', '.pyd', '.swp', '.swo', '.tmp'})
