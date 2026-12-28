@@ -1,5 +1,6 @@
 """Offline regression tests for the JavRanking 2.1.1 source layer."""
 import importlib.util
+import json
 import sys
 import unittest
 import tempfile
