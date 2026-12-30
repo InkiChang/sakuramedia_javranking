@@ -1,133 +1,137 @@
-"""Offline tests for the JavRanking source layer."""
-import importlib
+"""Offline regression tests for the JavRanking 2.1.1 source layer."""
 import importlib.util
+import json
+import sys
+import unittest
+import tempfile
+from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
-import pytest
-
-
-@pytest.fixture
-def source():
-    path = Path(__file__).parents[1] / 'sakuramedia_javranking' / 'source.py'
-    spec = importlib.util.spec_from_file_location('javranking_source_test', path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE_PATH = ROOT / "sakuramedia_javranking" / "source.py"
+SPEC = importlib.util.spec_from_file_location("javranking_source_under_test", SOURCE_PATH)
+source = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = source
+SPEC.loader.exec_module(source)
 
 
-def directory(*links, canonical='https://javranking.cc/zh-hans/rankings/'):
-    return '\n'.join([
-        f'Canonical HTML: {canonical}',
-        '',
-        *[f'- [{link.rsplit("/", 1)[-1]}]({link})' for link in links],
-    ])
+def directory(*slugs, canonical=None):
+    canonical = canonical or source.BASE
+    return "\n".join([f"Canonical HTML: {canonical}", ""] +
+                      [f"- [{slug}]({slug}.md)" for slug in slugs])
 
 
-def table(source, slug, count):
-    rows = '\n'.join(f'| {rank} | AAA-{rank:03} | Title |' for rank in range(1, count + 1))
-    return (f'Canonical HTML: {source.BASE}{slug}/\n\n'
-            '| Rank | Code | Title |\n| ---: | --- | --- |\n' + rows + '\n')
+def markdown_table(slug, codes):
+    rows = "\n".join(f"| {i} | {code} | Example title |"
+                      for i, code in enumerate(codes, 1))
+    return (f"Canonical HTML: {source.BASE}{slug}/\n\n"
+            "| Rank | Code | Title |\n| ---: | --- | --- |\n" + rows + "\n")
 
 
-@pytest.mark.parametrize('board_key,prefix', [
-    ('javlibrary_monthly', 'javlibrary-monthly'),
-    ('fanza_monthly', 'dmm-monthly'),
-    ('javdb_censored_monthly', 'javdb-censored-monthly'),
-])
-def test_resolve_latest_month_and_filter_future(source, board_key, prefix):
-    doc = directory(
-        f'{prefix}-2026-09.md', f'{prefix}-2026-11.md',
-        f'{prefix}-2026-12.md', f'{prefix}-2027-01.md',
-        f'{prefix}-2026-13.md', f'{prefix}-bad.md',
-    )
-    slug, period = source.resolve_monthly_slug(board_key, doc, today=source.date(2026, 12, 13))
-    assert slug == f'{prefix}-2026-12'
-    assert period == '2026-12'
+class SourceTests(unittest.TestCase):
+    def test_missing_period_cache_returns_consistent_empty_shape(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = source.load_period_cache(Path(temp) / "missing.json", source.MONTHLY_BOARDS)
+        self.assertEqual(cache["years"], ())
+        self.assertEqual(cache["months"], {key: () for key in source.MONTHLY_BOARDS})
+        self.assertNotIn("javdb_top250", cache["years"])
+
+    def test_corrupt_period_cache_returns_consistent_empty_shape(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "periods.json"
+            path.write_text("{invalid", encoding="utf-8")
+            cache = source.load_period_cache(path, source.MONTHLY_BOARDS)
+        self.assertEqual(cache["years"], ())
+        self.assertEqual(cache["months"], {key: () for key in source.MONTHLY_BOARDS})
+
+    def test_valid_period_cache_restores_discovered_months(self):
+        payload = {
+            "years": {"javdb_top250": ["2025", "2024"]},
+            "months": {
+                "javlibrary_monthly": ["2026-12", "2026-11"],
+                "fanza_monthly": ["2026-12"],
+                "javdb_censored_monthly": ["2026-10"],
+            },
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "periods.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with patch.object(source, 'date') as clock:
+                clock.today.return_value = date(2026, 12, 28)
+                cache = source.load_period_cache(path, source.MONTHLY_BOARDS)
+        self.assertEqual(cache["years"], ("2025", "2024"))
+        self.assertEqual(cache["months"]["javlibrary_monthly"], ("2026-12", "2026-11"))
+        self.assertEqual(cache["months"]["fanza_monthly"], ("2026-12",))
+        self.assertEqual(cache["months"]["javdb_censored_monthly"], ("2026-10",))
+
+    def test_monthly_periods_are_discovered_and_sorted(self):
+        doc = directory("javlibrary-monthly-2026-09", "javlibrary-monthly-2026-11",
+                        "javlibrary-monthly-2026-12", "javlibrary-monthly-2027-01",
+                        "javlibrary-monthly-2026-13", "javlibrary-monthly-invalid")
+        periods = source.list_monthly_periods("javlibrary-monthly", doc,
+                                              today=date(2026, 12, 28))
+        self.assertEqual(list(periods), ["2026-12", "2026-11", "2026-09"])
+
+    def test_monthly_resolver_selects_latest_and_explicit_published_month(self):
+        doc = directory("dmm-monthly-2026-10", "dmm-monthly-2026-12")
+        self.assertEqual(source.resolve_monthly_prefix("dmm-monthly", doc,
+                         today=date(2026, 12, 28)),
+                         ("dmm-monthly-2026-12", "2026-12"))
+        self.assertEqual(source.resolve_monthly_prefix("dmm-monthly", doc,
+                         period="2026-10", today=date(2026, 12, 28)),
+                         ("dmm-monthly-2026-10", "2026-10"))
+
+    def test_monthly_resolver_rejects_unpublished_month(self):
+        with self.assertRaises(ValueError):
+            source.resolve_monthly_prefix("javlibrary-monthly",
+                directory("javlibrary-monthly-2026-11"), period="2026-10")
+
+    def test_monthly_resolver_rejects_bad_canonical(self):
+        doc = directory("javlibrary-monthly-2026-11",
+                         canonical="https://example.invalid/rankings/")
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            source.resolve_monthly_prefix("javlibrary-monthly", doc)
+
+    def test_parse_table_returns_rank_ordered_codes(self):
+        self.assertEqual(source.parse_table(
+            markdown_table("sample-top250", ["AAA-002", "AAA-001"]),
+            "sample-top250"), ["AAA-002", "AAA-001"])
+
+    def test_parse_table_rejects_canonical_mismatch(self):
+        doc = "Canonical HTML: https://example.invalid/\n\n| Rank | Code | Title |\n| --- | --- | --- |"
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            source.parse_table(doc, "sample-top250")
+
+    def test_javdb_years_only_include_published_supported_years(self):
+        doc = directory("javdb-top250-2025", "javdb-top250-2024",
+                        "javdb-top250-2007", "javdb-top250-2027")
+        self.assertEqual(source.parse_javdb_top250_years(
+            doc, today=date(2026, 12, 28)), ("2025", "2024"))
+
+    def test_awarded_markdown_parses_exactly_one_hundred_unique_entries(self):
+        rows = "\n".join(
+            f"- [AAA-{i:03}: Example title](https://javranking.cc/zh-hans/videos/{i}/)"
+            for i in range(1, 101))
+        doc = f"Canonical HTML: {source.SITE}{source.AWARDED}/\n\n{rows}\n"
+        with patch.object(source, "download", return_value=doc):
+            numbers = source.fetch_awarded()
+        self.assertEqual(len(numbers), 100)
+        self.assertEqual((numbers[0], numbers[-1]), ("AAA-001", "AAA-100"))
+
+    def test_awarded_markdown_rejects_duplicate_codes(self):
+        rows = "\n".join(
+            f"- [AAA-{(i % 99) + 1:03}: Example title](https://javranking.cc/zh-hans/videos/{i}/)"
+            for i in range(1, 101))
+        doc = f"Canonical HTML: {source.SITE}{source.AWARDED}/\n\n{rows}\n"
+        with patch.object(source, "download", return_value=doc):
+            with self.assertRaisesRegex(ValueError, "重复"):
+                source.fetch_awarded()
+
+    def test_download_rejects_non_javranking_host(self):
+        with self.assertRaisesRegex(ValueError, "拒绝访问"):
+            source.download("https://example.invalid/boards.md")
 
 
-def test_fanza_maps_to_dmm_slug(source):
-    doc = directory('dmm-monthly-2026-10.md', 'dmm-monthly-2026-11.md')
-    assert source.resolve_monthly_slug('fanza_monthly', doc, today=source.date(2026, 12, 13)) == (
-        'dmm-monthly-2026-11', '2026-11')
-
-
-def test_monthly_selection_can_request_published_period(source):
-    doc = directory('javlibrary-monthly-2026-10.md', 'javlibrary-monthly-2026-11.md')
-    assert source.resolve_monthly_slug('javlibrary_monthly', doc, period='2026-10') == (
-        'javlibrary-monthly-2026-10', '2026-10')
-
-
-@pytest.mark.parametrize('doc', [
-    directory('javlibrary-monthly-2027-01.md'),
-    directory('javlibrary-monthly-2026-13.md'),
-    directory('javlibrary-monthly-bad.md'),
-    'Canonical HTML: https://example.invalid/rankings/\n- [x](javlibrary-monthly-2026-11.md)',
-])
-def test_monthly_selection_rejects_no_valid_candidate(source, doc):
-    with pytest.raises(ValueError):
-        source.resolve_monthly_slug('javlibrary_monthly', doc, today=source.date(2026, 12, 13))
-
-
-def test_monthly_selection_rejects_directory_format_change(source):
-    with pytest.raises(ValueError, match='canonical'):
-        source.resolve_monthly_slug(
-            'javlibrary_monthly',
-            '- [javlibrary-monthly-2026-11.md](javlibrary-monthly-2026-11.md)',
-        )
-
-
-def test_fetch_dynamic_reads_directory_and_reports_selection(source, monkeypatch):
-    calls = []
-    doc = directory('dmm-monthly-2026-11.md', 'dmm-monthly-2026-12.md')
-
-    def download(url, accept):
-        calls.append((url, accept))
-        if url == source.DIRECTORY_URL:
-            return doc
-        return table(source, 'dmm-monthly-2026-12', source.MIN_ITEMS['fanza_monthly'])
-
-    monkeypatch.setattr(source, 'download', download)
-    numbers, selection = source.fetch_with_selection('fanza_monthly', period='all')
-    assert len(numbers) == source.MIN_ITEMS['fanza_monthly']
-    assert selection.slug == 'dmm-monthly-2026-12'
-    assert selection.period == '2026-12'
-    assert calls == [
-        (source.DIRECTORY_URL, 'text/markdown'),
-        (source.BASE + 'dmm-monthly-2026-12.md', 'text/markdown'),
-    ]
-
-
-def test_each_board_has_independent_minimum(source):
-    assert list(source.BOARDS) == [
-        'weekly_hot', 'javlibrary_monthly', 'fanza_monthly',
-        'javdb_censored_monthly', 'awarded', 'javlibrary', 'javdb_top250',
-    ]
-    assert source.MIN_ITEMS == {
-        'weekly_hot': 200,
-        'javlibrary_monthly': 80,
-        'fanza_monthly': 70,
-        'javdb_censored_monthly': 50,
-        'awarded': 100,
-        'javlibrary': 200,
-        'javdb_top250': 200,
-    }
-
-
-def test_static_boards_use_fixed_slugs_and_safety_floor(source, monkeypatch):
-    calls = []
-
-    def download(url, accept):
-        calls.append(url)
-        slug = url.removeprefix(source.BASE).removesuffix('.md')
-        return table(source, slug, source.MIN_ITEMS['javdb_top250'])
-
-    monkeypatch.setattr(source, 'download', download)
-    numbers = source.fetch('javdb_top250')
-    assert numbers == [f'AAA-{rank:03}' for rank in range(1, 201)]
-    assert calls == [source.BASE + 'javdb-top250.md']
-
-
-def test_static_short_page_fails_closed(source, monkeypatch):
-    monkeypatch.setattr(source, 'download', lambda url, accept: table(source, 'javlibrary-top250', 199))
-    with pytest.raises(ValueError, match='至少 200'):
-        source.fetch('javlibrary')
+if __name__ == "__main__":
+    unittest.main()

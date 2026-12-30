@@ -1,0 +1,46 @@
+name: JavRanking Tests
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install settings-test dependency
+        run: python -m pip install "pydantic>=2,<3"
+
+      - name: Compile plugin modules
+        run: python -m py_compile sakuramedia_javranking/*.py
+
+      - name: Run offline regression tests
+        run: python -m unittest discover -s tests_javranking -v
+
+      - name: Build and verify installer ZIP
+        run: python build.py
+
+      - name: Upload verified installer package
+        uses: actions/upload-artifact@v4
+        with:
+          name: sakuramedia_javranking-2.1.1
+          path: |
+            dist/sakuramedia_javranking-2.1.1.zip
+            dist/sakuramedia_javranking-2.1.1.zip.sha256
+          if-no-files-found: error
+          retention-days: 14

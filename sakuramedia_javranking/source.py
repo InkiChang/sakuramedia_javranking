@@ -1,395 +1,271 @@
-"""Read public ranking metadata, without fetching images or media."""
-import json
-import logging
-import re
-import ssl
-import shutil
-import subprocess
-import tempfile
-import time
+"""JavRanking public Markdown source helpers (no media downloads)."""
+import json, logging, re, ssl, subprocess, tempfile, time, shutil
 from dataclasses import dataclass
 from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import Request, build_opener, HTTPRedirectHandler
 
-
-SITE = 'https://javranking.cc/zh-hans/'
-BASE = SITE + 'rankings/'
-AWARDED = 'most-awarded-videos'
-TOP_COUNT = 100
-DIRECTORY_URL = BASE + 'index.md'
-AWARDED_LINK = re.compile(r'^- \[.+\]\(' + re.escape(SITE) + r'videos/([0-9]{1,12})/\)\s*$')
-AWARDED_CODE = re.compile(r'[A-Z0-9][A-Z0-9._+ -]{0,63}')
-LIMIT = 2 * 1024 * 1024
-UA = 'SakuraMedia-JavRanking/1.0'
-
-# These bounds are deliberately per board: a short response is a failed
-# update, while the public boards do not all have the same catalogue size.
-MIN_ITEMS = {
-    'weekly_hot': 200,
-    'javlibrary_monthly': 80,
-    'fanza_monthly': 70,
-    'javdb_censored_monthly': 50,
-    'awarded': 100,
-    'javlibrary': 200,
-    'javdb_top250': 200,
+SITE='https://javranking.cc/zh-hans/'
+BASE=SITE+'rankings/'
+DIRECTORY_URL=BASE+'index.md'
+AWARDED='most-awarded-videos'
+TOP_COUNT=100
+LIMIT=2*1024*1024
+UA='SakuraMedia-JavRanking/2.1.1'
+BOARDS={
+ 'weekly_hot':('JavRanking 本周热播','javranking-hottest-top250-weekly'),
+ 'javlibrary_monthly':('JavLibrary 月度 TOP100','javlibrary-monthly'),
+ 'fanza_monthly':('FANZA 月榜','dmm-monthly'),
+ 'javdb_censored_monthly':('JavDB 有码月榜','javdb-censored-monthly'),
+ 'awarded':('全站神作总榜 TOP100',AWARDED),
+ 'javlibrary':('JavLibrary TOP250','javlibrary-top250'),
+ 'javdb_top250':('JavDB TOP250 总榜','javdb-top250'),
 }
-
-# Registration and UI discovery never depend on the network.  Dict insertion
-# order is the public order of the seven boards.
-BOARDS = {
-    'weekly_hot': ('JavRanking 本周热播', 'javranking-hottest-top250-weekly'),
-    'javlibrary_monthly': ('JavLibrary 月度 TOP100', 'javlibrary-monthly'),
-    'fanza_monthly': ('FANZA 月榜', 'dmm-monthly'),
-    'javdb_censored_monthly': ('JavDB 有码月榜', 'javdb-censored-monthly'),
-    'awarded': ('全站神作总榜 TOP100', AWARDED),
-    'javlibrary': ('JavLibrary TOP250', 'javlibrary-top250'),
-    'javdb_top250': ('JavDB TOP250 总榜', 'javdb-top250'),
-}
-
-MONTHLY_BOARDS = {
-    'javlibrary_monthly': 'javlibrary-monthly',
-    'fanza_monthly': 'dmm-monthly',
-    'javdb_censored_monthly': 'javdb-censored-monthly',
-}
-_MONTHLY_SLUG = re.compile(r'^(javlibrary-monthly|dmm-monthly|javdb-censored-monthly)-(\d{4})-(\d{2})$')
-_MARKDOWN_LINK = re.compile(r'\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
-_CANONICAL_DIRECTORY = re.compile(r'^Canonical(?: HTML)?:\s*(\S+)\s*$')
-
+MIN_ITEMS={'weekly_hot':200,'javlibrary_monthly':80,'fanza_monthly':70,'javdb_censored_monthly':50,'awarded':100,'javlibrary':200,'javdb_top250':200}
+MONTHLY_BOARDS={'javlibrary_monthly':'javlibrary-monthly','fanza_monthly':'dmm-monthly','javdb_censored_monthly':'javdb-censored-monthly'}
+_MONTHLY_RE=re.compile(r'^(?P<prefix>[a-z0-9-]+)-(\d{4})-(\d{2})$')
+_LINK_RE=re.compile(r'\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
 
 @dataclass(frozen=True)
 class BoardSelection:
-    board_key: str
-    slug: str
-    period: str = 'all'
-
-
-def _canonical_directory_urls():
-    """Return directory URLs accepted in a generated ranking index."""
-    return {BASE, BASE + 'index.md', BASE + 'index.html'}
-
-
-def _normalise_directory_link(raw):
-    """Convert one safe Markdown ranking link into a site-relative path."""
-    link = raw.strip().strip('<>')
-    parsed = urlsplit(link)
-    if parsed.scheme or parsed.netloc:
-        if parsed.scheme != 'https' or parsed.netloc != urlsplit(SITE).netloc:
-            return None
-        path = parsed.path
-    else:
-        path = link.split('#', 1)[0].split('?', 1)[0]
-        if path.startswith('./'):
-            path = path[2:]
-        if path.startswith('/'):
-            expected = urlsplit(BASE).path
-            if not path.startswith(expected):
-                return None
-            path = path[len(expected):]
-    prefix = urlsplit(BASE).path
-    if parsed.scheme or parsed.netloc:
-        if not path.startswith(prefix):
-            return None
-        path = path[len(prefix):]
-    path = path.strip('/')
-    if path.endswith('.md'):
-        path = path[:-3]
-    return path if '/' not in path and path else None
-
-
-def _directory_has_canonical(doc):
-    for line in doc.splitlines():
-        match = _CANONICAL_DIRECTORY.fullmatch(line.strip())
-        if not match:
-            continue
-        canonical = match.group(1).rstrip('/') + '/'
-        if canonical in _canonical_directory_urls():
-            return True
-    return False
-
-
-def _today_period(today=None):
-    today = today or date.today()
-    return today.year, today.month
-
-
-def _period_is_valid(year, month, today=None):
-    if not 2000 <= year <= 9999 or not 1 <= month <= 12:
-        return False
-    current_year, current_month = _today_period(today)
-    return (year, month) <= (current_year, current_month)
-
-
-def resolve_monthly_slug(board_key, directory_doc, period=None, today=None):
-    """Resolve a monthly board to the newest published ``(slug, period)``.
-
-    ``directory_doc`` must be the canonical rankings directory.  A caller may
-    pass ``period`` to request a published month explicitly; the directory is
-    still authoritative, so an absent or malformed month fails closed.
-    """
-    if board_key not in MONTHLY_BOARDS:
-        raise ValueError(f'{board_key}: 不是动态月榜')
-    if not isinstance(directory_doc, str) or not _directory_has_canonical(directory_doc):
-        raise ValueError('未收到排行榜目录的 canonical 页面')
-
-    expected_prefix = MONTHLY_BOARDS[board_key]
-    candidates = set()
-    for match in _MARKDOWN_LINK.finditer(directory_doc):
-        slug = _normalise_directory_link(match.group(1))
-        if slug is None:
-            continue
-        parsed = _MONTHLY_SLUG.fullmatch(slug)
-        if parsed and parsed.group(1) == expected_prefix:
-            year, month = int(parsed.group(2)), int(parsed.group(3))
-            if _period_is_valid(year, month, today):
-                candidates.add((year, month, slug))
-
-    if period is not None and period != '':
-        if not re.fullmatch(r'\d{4}-\d{2}', period):
-            raise ValueError(f'{board_key}: 非法月份 {period!r}')
-        wanted = tuple(map(int, period.split('-')))
-        selected = [candidate for candidate in candidates if candidate[:2] == wanted]
-        if not selected:
-            raise ValueError(f'{board_key}: 目录没有已发布月份 {period}')
-    else:
-        selected = list(candidates)
-    if not selected:
-        raise ValueError(f'{board_key}: 目录没有有效的已发布月份')
-    year, month, slug = max(selected)
-    return slug, f'{year:04d}-{month:02d}'
-
-
-def read_directory():
-    """Read and return the canonical ranking directory Markdown document."""
-    directory_doc = download(DIRECTORY_URL, 'text/markdown')
-    if not _directory_has_canonical(directory_doc):
-        raise ValueError('未收到排行榜目录的 canonical 页面')
-    return directory_doc
-
+    board_key:str
+    slug:str
+    period:str='all'
 
 class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+    def redirect_request(self,*args): return None
 
-
-class TransientDownloadError(OSError):
-    pass
-
-
-def download(url, accept):
+def download(url, accept='text/markdown'):
+    if not url.startswith(BASE) and not url.startswith(SITE): raise ValueError('拒绝访问非 JavRanking 地址')
     for attempt in range(3):
-        try:
-            return _download_once(url, accept)
-        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-            reason = exc.reason if isinstance(exc, URLError) else exc
-            transient = isinstance(reason, (TimeoutError, ConnectionResetError,
-                                           ssl.SSLEOFError, TransientDownloadError))
-            if isinstance(exc, HTTPError):
-                transient = exc.code in (502, 503, 504)
-            if isinstance(exc, UnicodeDecodeError):
-                transient = True
-            if not transient or attempt == 2:
-                raise RuntimeError(f'JavRanking 请求失败 {url}: {exc}') from exc
-            time.sleep(2 ** attempt)
+        try: return _download_once(url,accept)
+        except (OSError,ValueError,subprocess.TimeoutExpired) as exc:
+            reason=exc.reason if isinstance(exc,URLError) else exc
+            transient=isinstance(reason,(TimeoutError,ConnectionResetError,ssl.SSLEOFError,UnicodeDecodeError))
+            if isinstance(exc,HTTPError): transient=exc.code in (502,503,504)
+            if not transient or attempt==2: raise RuntimeError(f'JavRanking 请求失败 {url}: {exc}') from exc
+            time.sleep(2**attempt)
 
-
-def _download_once(url, accept):
-    curl = shutil.which('curl')
+def _download_once(url,accept):
+    curl=shutil.which('curl')
     try:
         if curl:
-            # Stream stdout and enforce LIMIT while receiving. curl's
-            # --max-filesize depends on Content-Length and is not a hard cap for
-            # chunked/unknown-length responses.
-            with tempfile.TemporaryFile() as error_output:
-                proc = subprocess.Popen(
-                    [curl, '-q', '--fail', '--silent', '--show-error',
-                     '--max-time', '25', '--user-agent', UA,
-                     '-H', f'Accept: {accept}', url],
-                    stdout=subprocess.PIPE, stderr=error_output,
-                )
-                chunks = []
-                size = 0
+            with tempfile.TemporaryFile() as errfile:
+                proc=subprocess.Popen([curl,'-q','--fail','--silent','--show-error','--max-time','25','--user-agent',UA,'-H',f'Accept: {accept}',url],stdout=subprocess.PIPE,stderr=errfile)
+                chunks=[]; size=0
                 try:
                     assert proc.stdout is not None
                     while True:
-                        chunk = proc.stdout.read(min(64 * 1024, LIMIT + 1 - size))
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                        size += len(chunk)
-                        if size > LIMIT:
-                            proc.kill()
-                            raise ValueError('响应超过 2 MiB 上限')
-                    return_code = proc.wait(timeout=30)
+                        chunk=proc.stdout.read(min(64*1024,LIMIT+1-size))
+                        if not chunk: break
+                        chunks.append(chunk); size+=len(chunk)
+                        if size>LIMIT: proc.kill(); raise ValueError('响应超过 2 MiB 上限')
+                    code=proc.wait(timeout=30)
                 except Exception:
-                    proc.kill()
-                    proc.wait()
-                    raise
-                if return_code:
-                    error_output.seek(0)
-                    detail = error_output.read(1024).decode(errors='replace').strip()
-                    if return_code in (28, 52, 55, 56):
-                        raise TransientDownloadError(detail or f'curl {return_code}')
-                    raise OSError(detail or f'curl 请求失败（退出码 {return_code}）')
-            raw = b''.join(chunks)
+                    proc.kill(); proc.wait(); raise
+                if code:
+                    errfile.seek(0); detail=errfile.read(1024).decode(errors='replace').strip()
+                    if code in (28,52,55,56): raise ConnectionResetError(detail or f'curl {code}')
+                    raise OSError(detail or f'curl 请求失败（退出码 {code}）')
+            raw=b''.join(chunks)
         else:
-            req = Request(url, headers={'User-Agent': UA, 'Accept': accept})
-            with build_opener(NoRedirect()).open(req, timeout=25) as response:
-                raw = response.read(LIMIT + 1)
-        if len(raw) > LIMIT:
-            raise ValueError('响应过大')
+            req=Request(url,headers={'User-Agent':UA,'Accept':accept})
+            with build_opener(NoRedirect()).open(req,timeout=25) as response: raw=response.read(LIMIT+1)
+        if len(raw)>LIMIT: raise ValueError('响应超过 2 MiB 上限')
         return raw.decode('utf-8-sig')
-    except subprocess.TimeoutExpired as exc:
-        raise TimeoutError('curl 请求超时') from exc
+    except subprocess.TimeoutExpired as exc: raise TimeoutError('curl 请求超时') from exc
+
+def _canonical(doc,url): return f'Canonical HTML: {url}' in doc.splitlines() or f'Canonical: {url}' in doc.splitlines()
+
+def read_directory():
+    doc=download(DIRECTORY_URL)
+    if not any(_canonical(doc,u) for u in (BASE,BASE+'index.md',BASE+'index.html')): raise ValueError('排行榜目录 canonical 校验失败')
+    return doc
+
+def list_monthly_periods(prefix,doc,today=None):
+    today=today or date.today()
+    if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*',prefix): raise ValueError('月榜前缀不合法')
+    if not any(_canonical(doc,u) for u in (BASE,BASE+'index.md',BASE+'index.html')): raise ValueError('排行榜目录 canonical 校验失败')
+    found={}
+    for link in _LINK_RE.findall(doc):
+        parsed=urlsplit(link)
+        if parsed.scheme or parsed.netloc:
+            if parsed.scheme!='https' or parsed.netloc!='javranking.cc' or not parsed.path.startswith('/zh-hans/rankings/'): continue
+            slug=parsed.path.rstrip('/').rsplit('/',1)[-1].removesuffix('.md')
+        else: slug=link.split('#')[0].split('?')[0].rstrip('/').rsplit('/',1)[-1].removesuffix('.md')
+        m=_MONTHLY_RE.fullmatch(slug)
+        if m and m.group('prefix')==prefix:
+            y,mo=int(m.group(2)),int(m.group(3))
+            if 2000<=y<=today.year and 1<=mo<=12 and (y,mo)<=(today.year,today.month): found[f'{y:04d}-{mo:02d}']=slug
+    return dict(sorted(found.items(),reverse=True))
+
+def resolve_monthly_prefix(prefix,doc,today=None,period=None):
+    today=today or date.today()
+    if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*',prefix): raise ValueError('月榜前缀不合法')
+    if not any(_canonical(doc,u) for u in (BASE,BASE+'index.md',BASE+'index.html')): raise ValueError('排行榜目录 canonical 校验失败')
+    found=list_monthly_periods(prefix,doc,today)
+    if not found: raise ValueError(f'{prefix}: 没有已发布的有效月份')
+    selected=period or max(found)
+    if selected not in found: raise ValueError(f'{prefix}: MD 目录中没有发布 {selected} 月份')
+    return found[selected],selected
+
+class TableRowError(ValueError):
+    """A transient partial row while the upstream table is being generated."""
 
 
-def parse_table(doc, slug):
-    lines = doc.splitlines()
-    if 'Canonical HTML: ' + BASE + slug + '/' not in lines:
-        raise ValueError(f'{slug}: 未收到该榜的 Markdown 页面')
-    header = next((i for i, line in enumerate(lines) if
-                   [c.strip() for c in line.strip('| ').split('|')][:2] == ['Rank', 'Code']), None)
-    if header is None or header + 1 >= len(lines) or not re.match(r'^\|\s*:?-+:?\s*\|', lines[header+1]):
-        raise ValueError(f'{slug}: 未找到 Rank / Code 榜单表')
-    rows = []
-    skipped = 0
-    for line in lines[header+2:]:
-        if not line.strip():
-            break
-        cells = line.strip().split('|', 3)
-        if len(cells) != 4 or cells[0] or not cells[1].strip().isascii() or not cells[1].strip().isdigit() or not cells[3].strip().endswith('|'):
-            raise ValueError(f'{slug}: 榜单行格式变化')
-        rank, code = int(cells[1]), cells[2].strip().upper()
-        if rank < 1:
-            raise ValueError(f'{slug}: 非法名次')
-        if not re.fullmatch(r'[A-Z0-9][A-Z0-9._+ -]{0,63}', code) or not any(c.isdigit() for c in code):
-            # Some DMM products have a descriptive name instead of an identifier.
-            skipped += 1
-            continue
-        rows.append((rank, code))
-    if not rows:
-        raise ValueError(f'{slug}: 榜单为空，取消更新')
-    if skipped * 10 > len(rows) + skipped:
-        raise ValueError(f'{slug}: 无效番号超过一成，取消更新')
-    return list(dict.fromkeys(code for _, code in sorted(rows, key=lambda row: row[0])))
-
-
-class VideoCodeParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.capture = None
-        self.codes = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag == 'p' and 'video-code' in (dict(attrs).get('class') or '').split():
-            self.capture = []
-
-    def handle_data(self, data):
-        if self.capture is not None:
-            self.capture.append(data)
-
-    def handle_endtag(self, tag):
-        if tag == 'p' and self.capture is not None:
-            self.codes.append(''.join(self.capture).strip().upper())
-            self.capture = None
-
-
-def valid_code(code):
-    return isinstance(code, str) and AWARDED_CODE.fullmatch(code) and any(c.isdigit() for c in code)
-
-
-def parse_awarded_ids(doc):
-    lines = doc.splitlines()
-    if f'Canonical HTML: {SITE}{AWARDED}/' not in lines:
-        raise ValueError('未收到全站神作总榜的 Markdown 页面')
-    ids = [m[1] for line in lines if (m := AWARDED_LINK.fullmatch(line))]
-    if len(ids) != TOP_COUNT or len(set(ids)) != TOP_COUNT:
-        raise ValueError(f'神作榜链接数量异常（{len(ids)} 条），保留旧榜')
-    return ids
-
-
-def fetch_awarded(cache_path):
-    ids = parse_awarded_ids(download(f'{SITE}{AWARDED}.md', 'text/markdown'))
-    cache = {}
-    if cache_path is not None:
-        try:
-            saved = json.loads(cache_path.read_text('utf-8'))
-            if isinstance(saved, dict):
-                cache = {key: saved[key] for key in ids if key in saved and valid_code(saved[key])}
-        except (FileNotFoundError, ValueError):
-            pass
-        except OSError as exc:
-            logging.getLogger(__name__).warning('无法读取番号缓存，本次使用内存：%s', exc)
-            cache_path = None
-    for key in ids:
-        if key in cache:
-            continue
-        parser = VideoCodeParser()
-        parser.feed(download(f'{SITE}videos/{key}/', 'text/html'))
-        parser.close()
-        if len(parser.codes) != 1 or not valid_code(parser.codes[0]):
-            raise ValueError(f'神作榜影片 {key} 缺少唯一有效番号，保留旧榜')
-        cache[key] = parser.codes[0]
-        if cache_path is not None:
-            # Checkpoint resolved IDs, so a transient error does not force a full restart.
-            try:
-                with tempfile.TemporaryDirectory(dir=cache_path.parent) as tmp:
-                    pending = Path(tmp) / 'numbers.json'
-                    pending.write_text(json.dumps(cache), encoding='utf-8')
-                    pending.replace(cache_path)
-            except OSError as exc:
-                logging.getLogger(__name__).warning('无法写入番号缓存，本次使用内存：%s', exc)
-                cache_path = None
-        time.sleep(0.35)
-    numbers = [cache[key] for key in ids]
-    if len(set(numbers)) != TOP_COUNT:
-        raise ValueError('神作榜番号有重复，保留旧榜')
-    return numbers
-
-
-def fetch_with_selection(board_key, period='', directory_doc=None):
-    """Fetch a board and return ``(numbers, selection)``.
-
-    The separate selection object lets a caller persist the actual monthly
-    slug/period while ``fetch`` remains the stable list-returning API.
-    """
-    try:
-        _, configured_slug = BOARDS[board_key]
-    except KeyError as exc:
-        raise ValueError(f'未知榜单 board_key: {board_key}') from exc
-    if board_key in MONTHLY_BOARDS:
-        if directory_doc is None:
-            directory_doc = read_directory()
-        requested_period = period if period not in ('', 'all') else None
-        slug, selected_period = resolve_monthly_slug(board_key, directory_doc, period=requested_period)
-    else:
-        slug, selected_period = configured_slug, 'all'
-        if period not in ('', 'all'):
-            raise ValueError(f'{board_key}: 固定榜单只支持 period=all')
-    table_error = None
+def fetch_table(slug):
     for attempt in range(3):
         try:
-            numbers = parse_table(download(BASE + slug + '.md', 'text/markdown'), slug)
-            table_error = None
-            break
-        except ValueError as exc:
-            table_error = exc
-            # A generated page can be complete enough to pass canonical checks
-            # while its table is still being updated. Re-read only this board.
-            if '榜单行格式变化' not in str(exc) or attempt == 2:
+            return parse_table(download(BASE + slug + '.md'), slug)
+        except TableRowError:
+            if attempt == 2:
                 raise
             time.sleep(2 ** attempt)
-    if table_error is not None:
-        raise table_error
-    minimum = MIN_ITEMS[board_key]
-    if len(numbers) < minimum:
-        raise ValueError(f'{BOARDS[board_key][0]} 仅抓到 {len(numbers)} 个番号（至少 {minimum} 个）')
-    return numbers, BoardSelection(board_key, slug, selected_period)
 
 
-def fetch(board_key, period=''):
-    """Fetch and validate one board, returning its complete ranked numbers."""
-    return fetch_with_selection(board_key, period)[0]
+def parse_table(doc,slug):
+    if not _canonical(doc,BASE+slug+'/'): raise ValueError(f'{slug}: canonical 页面校验失败')
+    lines=doc.splitlines()
+    header=next((i for i,l in enumerate(lines) if [x.strip() for x in l.strip('| ').split('|')][:2]==['Rank','Code']),None)
+    if header is None or header+1>=len(lines) or not re.match(r'^\|\s*:?-+:?\s*\|',lines[header+1]): raise ValueError(f'{slug}: 未找到 Rank / Code 表格')
+    rows=[]; skipped=0
+    for line in lines[header+2:]:
+        if not line.strip(): break
+        cells=line.strip().split('|',3)
+        if len(cells)!=4 or cells[0] or not re.fullmatch('[0-9]+', cells[1].strip()) or not cells[3].strip().endswith('|'):
+            raise TableRowError(f'{slug}: 榜单行格式变化')
+        rank=int(cells[1]); code=cells[2].strip().upper()
+        if rank<1: raise ValueError('非法名次')
+        if not re.fullmatch(r'[A-Z0-9][A-Z0-9._+ -]{0,63}',code) or not any(c.isdigit() for c in code): skipped+=1; continue
+        rows.append((rank,code))
+    if not rows or skipped*10>len(rows)+skipped: raise ValueError(f'{slug}: 空榜或无效番号比例过高')
+    return list(dict.fromkeys(c for _,c in sorted(rows, key=lambda row: row[0])))
+
+class VideoCodeParser(HTMLParser):
+    def __init__(self): super().__init__(); self.capture=None; self.codes=[]
+    def handle_starttag(self,tag,attrs):
+        if tag=='p' and 'video-code' in (dict(attrs).get('class') or '').split(): self.capture=[]
+    def handle_data(self,data):
+        if self.capture is not None: self.capture.append(data)
+    def handle_endtag(self,tag):
+        if tag=='p' and self.capture is not None: self.codes.append(''.join(self.capture).strip().upper()); self.capture=None
+
+def fetch_awarded(cache_path=None):
+    """Read awarded video codes directly from the canonical Markdown list.
+
+    cache_path remains an optional compatibility argument for plugin.py callers;
+    the Markdown now contains the codes, so detail-page lookups and the old
+    ID-to-code cache are no longer needed.
+    """
+    doc=download(SITE+AWARDED+'.md')
+    if not _canonical(doc,SITE+AWARDED+'/'):
+        raise ValueError('神作榜 canonical 校验失败')
+    numbers=[]
+    video_ids=[]
+    for line in doc.splitlines():
+        match=re.match(r'^\s*-\s+\[([^\]]+)\]\((https://javranking\.cc/zh-hans/videos/[0-9]{1,12}/)\)\s*$',line)
+        if not match:
+            continue
+        label,url=match.groups()
+        parsed=urlsplit(url)
+        if parsed.scheme!='https' or parsed.netloc!='javranking.cc' or not re.fullmatch(r'/zh-hans/videos/[0-9]{1,12}/',parsed.path):
+            raise ValueError('神作榜包含非预期影片链接')
+        if ':' not in label:
+            raise ValueError('神作榜 Markdown 记录缺少番号分隔符')
+        code=label.split(':',1)[0].strip().upper()
+        if not re.fullmatch(r'[A-Z0-9][A-Z0-9._+ -]{0,63}',code) or not any(c.isdigit() for c in code):
+            raise ValueError(f'神作榜存在无效番号：{code!r}')
+        numbers.append(code)
+        video_ids.append(parsed.path.rstrip('/').rsplit('/',1)[-1])
+    if len(numbers)!=TOP_COUNT:
+        raise ValueError(f'神作榜 Markdown 仅解析到 {len(numbers)} 条影片（应为 {TOP_COUNT} 条）')
+    if len(set(video_ids))!=TOP_COUNT:
+        raise ValueError('神作榜影片详情链接重复')
+    if len(set(numbers))!=TOP_COUNT:
+        raise ValueError('神作榜番号重复')
+    return numbers
+
+def parse_javdb_top250_years(doc,today=None):
+    """Extract published JavDB TOP250 years from the canonical directory Markdown."""
+    today=today or date.today()
+    if not _canonical(doc,BASE) and not _canonical(doc,BASE+'index.md') and not _canonical(doc,BASE+'index.html'):
+        raise ValueError('排行榜目录 canonical 校验失败')
+    years=set()
+    for link in _LINK_RE.findall(doc):
+        parsed=urlsplit(link)
+        if parsed.scheme or parsed.netloc:
+            if parsed.scheme!='https' or parsed.netloc!='javranking.cc' or not parsed.path.startswith('/zh-hans/rankings/'):
+                continue
+            slug=parsed.path.rstrip('/').rsplit('/',1)[-1].removesuffix('.md')
+        else:
+            slug=link.split('#')[0].split('?')[0].rstrip('/').rsplit('/',1)[-1].removesuffix('.md')
+        match=re.fullmatch(r'javdb-top250-(20\d{2})',slug)
+        if match:
+            year=int(match.group(1))
+            if 2008<=year<=today.year:
+                years.add(str(year))
+    return tuple(sorted(years,reverse=True))
+
+
+
+def load_period_cache(path, monthly_board_keys):
+    """Load discovered ranking periods; return a consistently shaped empty cache on failure."""
+    empty={'years':(), 'months':{key:() for key in monthly_board_keys}}
+    try:
+        raw=json.loads(Path(path).read_text('utf-8'))
+        years=raw.get('years',{}).get('javdb_top250',[])
+        if not isinstance(years,list) or any(not isinstance(y,str) or len(y)!=4 or not y.isdigit() for y in years):
+            years=[]
+        today = date.today()
+        years = [y for y in years if y.isascii() and 2008 <= int(y) <= today.year]
+        months_raw=raw.get('months',{})
+        months={}
+        for key in monthly_board_keys:
+            values=months_raw.get(key,[]) if isinstance(months_raw,dict) else []
+            if isinstance(values,list) and all(isinstance(v,str) and re.fullmatch(r'20\d{2}-(0[1-9]|1[0-2])',v) for v in values):
+                months[key]=tuple(sorted({v for v in values if v.isascii() and v <= today.strftime('%Y-%m')},reverse=True))
+            else:
+                months[key]=()
+        return {'years':tuple(sorted(set(years),reverse=True)),'months':months}
+    except (OSError,ValueError,TypeError,AttributeError):
+        return empty
+
+
+def fetch_builtin(key,period='all',directory_doc=None,cache_path=None,*,cached_months=None):
+    if key not in BOARDS: raise ValueError(f'未知内置榜单：{key}')
+    if key=='awarded': numbers=fetch_awarded(cache_path); slug=AWARDED; selected='all'
+    elif key in MONTHLY_BOARDS:
+        if cached_months is not None:
+            if period not in cached_months or not re.fullmatch(r'20[0-9]{2}-(0[1-9]|1[0-2])', period):
+                raise ValueError(f'{key}: invalid cached month {period}')
+            slug, selected = f'{MONTHLY_BOARDS[key]}-{period}', period
+        else:
+            slug,selected=resolve_monthly_prefix(MONTHLY_BOARDS[key],directory_doc or read_directory(),period=None if period in ('','all') else str(period))
+        numbers=fetch_table(slug)
+    else:
+        if key=='weekly_hot':
+            if period!='weekly': raise ValueError('本周热播只支持 weekly 周期')
+            slug=BOARDS[key][1]; selected='weekly'
+        elif key=='javdb_top250' and re.fullmatch(r'20\d{2}',str(period)):
+            year=int(period)
+            if not 2008<=year<=date.today().year: raise ValueError(f'不支持的 JavDB TOP250 年份：{period}')
+            slug=f'javdb-top250-{period}'
+            selected=str(period)
+        else:
+            if period not in ('','all'): raise ValueError('固定榜单只支持 all 周期')
+            slug=BOARDS[key][1]; selected='all'
+        numbers=fetch_table(slug)
+    minimum=MIN_ITEMS[key]
+    if len(numbers)<minimum: raise ValueError(f'{BOARDS[key][0]} 仅抓到 {len(numbers)} 个番号（至少 {minimum} 个）')
+    return numbers,BoardSelection(key,slug,selected)
+
+def fetch_custom(board, directory_doc=None):
+    if board.get('monthly_prefix'):
+        slug,period=resolve_monthly_prefix(board['monthly_prefix'],directory_doc or read_directory())
+    else: slug,period=board['slug'],'all'
+    numbers=fetch_table(slug)
+    if len(numbers)<board['min_items']: raise ValueError(f"{board['name']} 仅抓到 {len(numbers)} 个番号（至少 {board['min_items']} 个）")
+    return numbers,BoardSelection(board['key'],slug,str(board.get('period') or 'all'))

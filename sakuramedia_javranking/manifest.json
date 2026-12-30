@@ -5,13 +5,17 @@
     "zh-CN": "JavRanking 影片排行榜",
     "en": "JavRanking Movie Rankings"
   },
-  "description": "同步 JavRanking 的七个榜单，支持手动同步与每日定时更新。",
+  "description": "同步 JavRanking 榜单，支持内置榜单开关和自定义榜单。",
   "description_i18n": {
-    "zh-CN": "同步 JavRanking 的七个榜单，支持手动同步与每日定时更新。",
-    "en": "Sync seven JavRanking boards with manual and daily scheduled updates."
+    "zh-CN": "同步 JavRanking 榜单，支持内置榜单开关和自定义榜单。",
+    "en": "Sync JavRanking boards with configurable built-in and custom boards."
   },
-  "version": "2.0.1",
-  "host_api_version": 18,
-  "requires_python": ">=3.10",
-  "dependencies": []
+  "version": "2.1.1",
+  "host_api_version": 20,
+  "settings_model": "Settings",
+  "requires_python": ">=3.10,<3.11",
+  "dependencies": [],
+  "author": "InkiChang (upstream), Tonyzsz (maintainer)",
+  "homepage": "https://github.com/Tonyzsz/sakuramedia_javranking",
+  "release_api_url": "https://tinypinglite.github.io/sakuramedia-plugin-market/releases/sakuramedia_javranking.json"
 }
