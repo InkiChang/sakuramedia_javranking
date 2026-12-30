@@ -38,9 +38,9 @@ jobs:
       - name: Upload verified installer package
         uses: actions/upload-artifact@v4
         with:
-          name: sakuramedia_javranking-2.1.1
+          name: sakuramedia_javranking-2.1.2
           path: |
-            dist/sakuramedia_javranking-2.1.1.zip
-            dist/sakuramedia_javranking-2.1.1.zip.sha256
+            dist/sakuramedia_javranking-2.1.2.zip
+            dist/sakuramedia_javranking-2.1.2.zip.sha256
           if-no-files-found: error
           retention-days: 14

@@ -54,7 +54,7 @@ python -m unittest discover -s tests_javranking -v
 python build.py
 ```
 
-[构建脚本](build.py) 从插件清单读取版本，生成 `dist/sakuramedia_javranking-2.1.1.zip` 和对应的 `.zip.sha256` 文件。脚本校验 ZIP 内容，确保根目录包含 `manifest.json`，排除运行数据目录 `data/`。如果同名压缩包或校验文件已存在，脚本会拒绝覆盖。
+[构建脚本](build.py) 从插件清单读取版本，在 `dist/` 目录生成带版本号的 ZIP 和对应的 `.zip.sha256` 文件。脚本校验 ZIP 内容，确保根目录包含 `manifest.json`，排除运行数据目录 `data/`。如果同名压缩包或校验文件已存在，脚本会拒绝覆盖。
 
 离线测试使用模拟宿主验证任务逻辑。实际安装和在线同步仍需在 SakuraMedia 环境中验证。
 

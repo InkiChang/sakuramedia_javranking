@@ -1,6 +1,6 @@
 # SakuraMedia JavRanking 影片排行榜
 
-**版本：2.1.1** · **Host API：20** · **Python：>=3.10,<3.11**
+**版本：2.1.2** · **Host API：20** · **Python：>=3.10,<3.11**
 
 JavRanking 插件将 JavRanking 站内榜单同步到 SakuraMedia 排行榜。插件先获取榜单番号，再结合本地影片库完成匹配和排行榜同步；支持内置榜单独立开关、自定义榜单、月榜周期发现、JavDB TOP250 年度榜及任务进度反馈。
 
@@ -178,7 +178,11 @@ JavDB TOP250 同时支持：
 python3 -m py_compile __init__.py plugin.py settings.py source.py
 ```
 
-运行离线回归测试：`python3 -m unittest discover -s tests_javranking -v`。在仓库根目录使用 `python3 build.py /tmp/sakuramedia_javranking-2.1.1.zip` 构建安装包；构建脚本会验证 ZIP 根目录结构、文件内容及 SHA-256。发布前还应在目标 SakuraMedia 环境执行官方插件检查。
+在仓库根目录运行 `python3 -m unittest discover -s tests_javranking -v` 执行离线回归测试。运行 `python3 build.py` 构建安装包，脚本会验证 ZIP 根目录结构和文件内容，并生成 SHA-256 校验文件。发布前还应在目标 SakuraMedia 环境执行官方插件检查。
+
+## 2.1.2 版本说明
+
+插件清单中的作者更正为 InkiChang，主页指向 [InkiChang/sakuramedia_javranking](https://github.com/InkiChang/sakuramedia_javranking)。
 
 ## 2.1.1 版本说明
 
