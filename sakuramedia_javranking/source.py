@@ -14,7 +14,7 @@ DIRECTORY_URL=BASE+'index.md'
 AWARDED='most-awarded-videos'
 TOP_COUNT=100
 LIMIT=2*1024*1024
-UA='SakuraMedia-JavRanking/2.1.1'
+UA='SakuraMedia-JavRanking/2.1.2'
 BOARDS={
  'weekly_hot':('JavRanking 本周热播','javranking-hottest-top250-weekly'),
  'javlibrary_monthly':('JavLibrary 月度 TOP100','javlibrary-monthly'),

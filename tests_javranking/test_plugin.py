@@ -1,4 +1,4 @@
-"""Manifest and settings validation tests for JavRanking 2.1.1."""
+"""Manifest and settings validation tests for JavRanking."""
 import json
 import unittest
 from pathlib import Path
@@ -12,7 +12,9 @@ class ManifestTests(unittest.TestCase):
     def test_manifest_declares_release_metadata(self):
         m = json.loads((ROOT / "sakuramedia_javranking" / "manifest.json").read_text("utf-8"))
         self.assertEqual((m["plugin_id"], m["version"], m["host_api_version"]),
-                         ("sakuramedia_javranking", "2.1.1", 20))
+                         ("sakuramedia_javranking", "2.1.2", 20))
+        self.assertEqual(m["author"], "InkiChang")
+        self.assertEqual(m["homepage"], "https://github.com/InkiChang/sakuramedia_javranking")
         self.assertEqual(m["requires_python"], ">=3.10,<3.11")
         self.assertTrue(m["release_api_url"].endswith("/sakuramedia_javranking.json"))
 

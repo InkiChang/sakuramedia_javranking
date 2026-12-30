@@ -20,7 +20,7 @@ SPEC.loader.exec_module(builder)
 class BuildTests(unittest.TestCase):
     def test_build_creates_installer_zip_and_checksum(self):
         with tempfile.TemporaryDirectory() as temp:
-            archive = Path(temp) / "sakuramedia_javranking-2.1.1.zip"
+            archive = Path(temp) / "sakuramedia_javranking-2.1.2.zip"
             result = subprocess.run([sys.executable, str(BUILD), str(archive)],
                 cwd=ROOT, capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
