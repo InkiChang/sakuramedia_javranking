@@ -1,6 +1,6 @@
 <h1 align="center">SakuraMedia JavRanking 影片排行榜</h1>
 
-<p align="center">将 JavRanking 公开榜单同步到 SakuraMedia，支持手动更新、每日自动同步和按月份查看历史榜单。</p>
+<p align="center">这里是 InkiChang 的 SakuraMedia JavRanking 插件主仓库。插件将 JavRanking 公开榜单同步到 SakuraMedia，支持手动更新、每日自动同步和按月份查看历史榜单。</p>
 
 <p align="center">
   <a href="https://github.com/InkiChang/sakuramedia_javranking/releases/tag/v2.1.1"><img src="https://img.shields.io/badge/version-2.1.1-blue" alt="版本 2.1.1"></a>
@@ -58,8 +58,10 @@ python build.py
 
 离线测试使用模拟宿主验证任务逻辑。实际安装和在线同步仍需在 SakuraMedia 环境中验证。
 
-## 致谢与许可
+## 致谢
 
 感谢 [Tonyzsz](https://github.com/Tonyzsz) 提交 [PR #1](https://github.com/InkiChang/sakuramedia_javranking/pull/1)。该 PR 已合并到 `main` 并随 v2.1.1 发布，带来了自定义榜单、月榜周期发现、JavDB 年度榜、神作总榜 Markdown 解析，以及测试和构建改进。
+
+## 许可
 
 本项目采用 [MIT 许可证](LICENSE)。Copyright (c) 2026 InkiChang。
