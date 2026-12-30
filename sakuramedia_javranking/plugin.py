@@ -1,4 +1,6 @@
 import json,logging
+from tempfile import NamedTemporaryFile
+from threading import RLock
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
@@ -42,28 +44,49 @@ def register(context):
     discovered_years=list(cached_periods['years'])
     discovered_months=dict(cached_periods['months'])
 
-    def save_periods(years=None,months=None):
-        current=load_periods()
-        merged_years=tuple(sorted(set(current['years']) | set(years if years is not None else discovered_years),reverse=True))
-        merged_months={key:tuple(sorted(set(current['months'].get(key,())) | set((months or {}).get(key,discovered_months.get(key,()))),reverse=True)) for key in MONTHLY_BOARDS}
-        payload={'years':{'javdb_top250':list(merged_years)},'months':{key:list(values) for key,values in merged_months.items()}}
-        periods_cache.parent.mkdir(parents=True,exist_ok=True)
-        tmp=periods_cache.with_suffix('.json.tmp')
-        tmp.write_text(json.dumps(payload,ensure_ascii=False,indent=2)+'\n','utf-8')
-        tmp.replace(periods_cache)
-        discovered_years[:]=merged_years
-        discovered_months.update(merged_months)
+    refresh_lock = RLock()
 
-    def refresh_monthly_periods(doc):
-        current={key:tuple(list_monthly_periods(prefix,doc).keys()) for key,prefix in MONTHLY_BOARDS.items()}
-        save_periods(months=current)
-        return current
+    def save_periods(years, months):
+        payload = {'years': {'javdb_top250': years}, 'months': months}
+        tmp = None
+        try:
+            periods_cache.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(mode='w', encoding='utf-8', dir=periods_cache.parent,
+                                    prefix='javranking-', suffix='.tmp', delete=False) as stream:
+                tmp = Path(stream.name)
+                json.dump(payload, stream, ensure_ascii=False, indent=2)
+            tmp.replace(periods_cache)
+        except OSError as exc:
+            logging.warning('Cannot persist JavRanking periods: %s', exc)
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError as exc:
+                    logging.warning('Cannot remove temporary period cache: %s', exc)
 
-    def refresh_years(doc=None):
-        doc=doc if doc is not None else read_directory()
-        years=parse_javdb_top250_years(doc)
-        save_periods(years=years)
-        return doc
+    def refresh(reporter):
+        # One complete snapshot per run; never mix withdrawn and current periods.
+        with refresh_lock:
+            try:
+                doc = read_directory()
+                months = {k: tuple(list_monthly_periods(prefix, doc))
+                          for k, prefix in MONTHLY_BOARDS.items()}
+                years = parse_javdb_top250_years(doc)
+            except (RuntimeError, OSError) as exc:
+                reporter.emit(text=tr('runtime.error.directory_refresh',
+                                      'Directory unavailable, using cached periods: {error}', error=str(exc)))
+                return dict(directory_doc=None, months=dict(discovered_months),
+                            years=tuple(discovered_years), offline=True)
+            discovered_years[:] = years
+            discovered_months.update(months)
+            for board in boards:
+                if board.key in months:
+                    board.default_period = next(iter(months[board.key]), None)
+            save_periods(years, months)
+            reporter.emit(text=tr('runtime.status.directory_updated',
+                                  'Updated ranking periods ({year_count} years)', year_count=len(years)))
+            return dict(directory_doc=doc, months=months, years=years)
 
     def year_enabled(period):
         return period in enabled_years and period in discovered_years
@@ -96,11 +119,16 @@ def register(context):
         period=str(period or 'auto').strip().lower()
         if key not in all_names: raise ValueError(tr('runtime.error.unknown_board','Unknown board_key. Valid values: {keys}',keys=', '.join(all_names)))
         if not enabled[key]: raise ValueError(tr('runtime.error.board_disabled','Board {board} is disabled',board=board_label(key)))
+        if period == 'all' and (key in MONTHLY_BOARDS or key == 'weekly_hot'):
+            period = 'auto'  # Legacy v2.0 job parameters; leave old partitions intact.
+        if round_cache is None and (key in MONTHLY_BOARDS or
+                                    (key == 'javdb_top250' and period not in ('auto', 'all'))):
+            round_cache = refresh(reporter)
+        months = (round_cache or {}).get('months', {}).get(key, ())
         if period=='auto':
             if key in custom_map: period=custom_map[key]['period']
             elif key in MONTHLY_BOARDS:
-                months=discovered_months.get(key,())
-                if not months: raise ValueError(tr('runtime.error.monthly_period_unknown','{board} has no discovered YYYY-MM period yet',board=board_label(key)))
+                if not months: raise ValueError(tr('runtime.error.monthly_period_unknown','{board} has no discovered YYYY-MM period yet',board=board_label(key),period=period))
                 period=months[0]
             elif key=='weekly_hot': period='weekly'
             else: period='all'
@@ -108,7 +136,7 @@ def register(context):
             raise ValueError(tr('runtime.error.custom_period','Custom board {board} only supports period {period}',board=board_label(key),period=custom_map[key]['period']))
         if key not in custom_map and key not in MONTHLY_BOARDS and key not in ('javdb_top250','weekly_hot') and period!='all': raise ValueError(tr('runtime.error.all_only','This board only supports the all period'))
         if key=='weekly_hot' and period!='weekly': raise ValueError(tr('runtime.error.weekly_only','Weekly Hot only supports the weekly period'))
-        if key in MONTHLY_BOARDS and period not in discovered_months.get(key,()):
+        if key in MONTHLY_BOARDS and period not in months:
             raise ValueError(tr('runtime.error.monthly_period_unknown','{board} has not discovered period {period}; monthly boards only accept discovered YYYY-MM periods',board=board_label(key),period=period))
         if key=='javdb_top250' and period!='all' and not year_enabled(period):
             raise ValueError(tr('runtime.error.javdb_year_unavailable','JavDB TOP250 year {year} is disabled or has not been discovered',year=period))
@@ -116,18 +144,23 @@ def register(context):
         directory_doc=None
         is_monthly=(custom_map[key].get('monthly_prefix') is not None) if key in custom_map else key in ('javlibrary_monthly','fanza_monthly','javdb_censored_monthly')
         if is_monthly and round_cache is not None:
-            if 'directory_doc' not in round_cache: round_cache['directory_doc']=read_directory()
+            if round_cache.get('error'):
+                raise RuntimeError(round_cache['error'])
+            if key in custom_map and round_cache.get('offline'):
+                raise RuntimeError('Custom monthly boards require the live directory')
             directory_doc=round_cache['directory_doc']
         try:
             if key in custom_map: numbers,selection=fetch_custom(custom_map[key],directory_doc=directory_doc)
             else:
-                numbers,selection=fetch_builtin(key,period,directory_doc=directory_doc,cache_path=context.data_dir/'awarded-numbers.json' if key=='awarded' else None)
+                cached = months if (round_cache or {}).get('offline') else None
+                numbers,selection=fetch_builtin(key,period,directory_doc=directory_doc,cached_months=cached,
+                                                cache_path=context.data_dir/'awarded-numbers.json' if key=='awarded' else None)
         except Exception as exc:
             raise RuntimeError(tr('runtime.error.source_fetch_failed','Failed to fetch {board} from JavRanking: {detail}',board=board_label(key),detail=str(exc))) from exc
         actual_period=selection.period
         if key in MONTHLY_BOARDS and actual_period!=period:
             period=actual_period
-        probes=list(dict.fromkeys(numbers[i] for i in (0,1,len(numbers)//4,len(numbers)//2,len(numbers)-1)))
+        probes=list(dict.fromkeys(numbers[i] for i in (0, min(1, len(numbers)-1), len(numbers)//4, len(numbers)//2, len(numbers)-1)))
         if not context.movies.find_by_numbers(probes):
             failures=[]
             for number in probes:
@@ -154,21 +187,25 @@ def register(context):
         return result
 
     def sync_all(reporter,params):
-        results={}; errors=[]; round_cache={}
-        try:
-            directory_doc=read_directory()
-            refresh_monthly_periods(directory_doc)
-            refresh_years(directory_doc)
-            round_cache['directory_doc']=directory_doc
-            reporter.emit(text=tr('runtime.status.directory_updated','JavRanking: discovered {year_count} JavDB TOP250 years; monthly periods refreshed',year_count=len(discovered_years)))
-        except Exception as exc:
-            errors.append(tr('runtime.error.directory_refresh','Failed to refresh ranking directory; continue using local cache: {error}',error=str(exc)))
-            reporter.emit(text=errors[-1])
+        results = {}
+        errors = []
+        round_cache = {}
+        need_years = enabled['javdb_top250'] and enabled_years
+        if need_years or any(enabled[k] and (k in MONTHLY_BOARDS or custom_map.get(k, {}).get('monthly_prefix'))
+                             for k in all_names):
+            try:
+                round_cache = refresh(reporter)
+            except ValueError as exc:
+                # Invalid canonical or malformed directory: fail closed for dynamic boards.
+                round_cache = {'error': str(exc)}
+                errors.append(str(exc))
+            if need_years and not round_cache.get('years'):
+                errors.append('javdb_top250: no annual periods available')
         targets=[]
         for key in all_names:
             if not enabled[key]: continue
             if key in MONTHLY_BOARDS:
-                months=discovered_months.get(key,())
+                months=round_cache.get('months', {}).get(key, ())
                 if not months:
                     errors.append(f'{key}: 没有可用的月榜周期')
                     continue
@@ -176,7 +213,7 @@ def register(context):
             else:
                 targets.append((key,custom_map[key]['period'] if key in custom_map else ('weekly' if key=='weekly_hot' else 'all'))) 
             if key=='javdb_top250':
-                targets.extend((key,year) for year in discovered_years if year in enabled_years)
+                targets.extend((key,year) for year in round_cache.get('years', ()) if year in enabled_years)
         total=len(targets)
         def report_progress(current,text):
             if total:

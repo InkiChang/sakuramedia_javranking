@@ -57,7 +57,9 @@ class SourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "periods.json"
             path.write_text(json.dumps(payload), encoding="utf-8")
-            cache = source.load_period_cache(path, source.MONTHLY_BOARDS)
+            with patch.object(source, 'date') as clock:
+                clock.today.return_value = date(2026, 12, 28)
+                cache = source.load_period_cache(path, source.MONTHLY_BOARDS)
         self.assertEqual(cache["years"], ("2025", "2024"))
         self.assertEqual(cache["months"]["javlibrary_monthly"], ("2026-12", "2026-11"))
         self.assertEqual(cache["months"]["fanza_monthly"], ("2026-12",))

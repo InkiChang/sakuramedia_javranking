@@ -44,7 +44,7 @@ def download(url, accept='text/markdown'):
         try: return _download_once(url,accept)
         except (OSError,ValueError,subprocess.TimeoutExpired) as exc:
             reason=exc.reason if isinstance(exc,URLError) else exc
-            transient=isinstance(reason,(TimeoutError,ConnectionResetError,ssl.SSLEOFError))
+            transient=isinstance(reason,(TimeoutError,ConnectionResetError,ssl.SSLEOFError,UnicodeDecodeError))
             if isinstance(exc,HTTPError): transient=exc.code in (502,503,504)
             if not transient or attempt==2: raise RuntimeError(f'JavRanking 请求失败 {url}: {exc}') from exc
             time.sleep(2**attempt)
@@ -112,6 +112,20 @@ def resolve_monthly_prefix(prefix,doc,today=None,period=None):
     if selected not in found: raise ValueError(f'{prefix}: MD 目录中没有发布 {selected} 月份')
     return found[selected],selected
 
+class TableRowError(ValueError):
+    """A transient partial row while the upstream table is being generated."""
+
+
+def fetch_table(slug):
+    for attempt in range(3):
+        try:
+            return parse_table(download(BASE + slug + '.md'), slug)
+        except TableRowError:
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+
+
 def parse_table(doc,slug):
     if not _canonical(doc,BASE+slug+'/'): raise ValueError(f'{slug}: canonical 页面校验失败')
     lines=doc.splitlines()
@@ -121,13 +135,14 @@ def parse_table(doc,slug):
     for line in lines[header+2:]:
         if not line.strip(): break
         cells=line.strip().split('|',3)
-        if len(cells)!=4 or cells[0] or not cells[1].strip().isdigit() or not cells[3].strip().endswith('|'): raise ValueError(f'{slug}: 榜单行格式变化')
+        if len(cells)!=4 or cells[0] or not re.fullmatch('[0-9]+', cells[1].strip()) or not cells[3].strip().endswith('|'):
+            raise TableRowError(f'{slug}: 榜单行格式变化')
         rank=int(cells[1]); code=cells[2].strip().upper()
         if rank<1: raise ValueError('非法名次')
         if not re.fullmatch(r'[A-Z0-9][A-Z0-9._+ -]{0,63}',code) or not any(c.isdigit() for c in code): skipped+=1; continue
         rows.append((rank,code))
     if not rows or skipped*10>len(rows)+skipped: raise ValueError(f'{slug}: 空榜或无效番号比例过高')
-    return list(dict.fromkeys(c for _,c in sorted(rows)))
+    return list(dict.fromkeys(c for _,c in sorted(rows, key=lambda row: row[0])))
 
 class VideoCodeParser(HTMLParser):
     def __init__(self): super().__init__(); self.capture=None; self.codes=[]
@@ -192,8 +207,6 @@ def parse_javdb_top250_years(doc,today=None):
             year=int(match.group(1))
             if 2008<=year<=today.year:
                 years.add(str(year))
-    if not years:
-        raise ValueError('排行榜目录中没有发现有效的 JavDB TOP250 年度榜')
     return tuple(sorted(years,reverse=True))
 
 
@@ -206,12 +219,14 @@ def load_period_cache(path, monthly_board_keys):
         years=raw.get('years',{}).get('javdb_top250',[])
         if not isinstance(years,list) or any(not isinstance(y,str) or len(y)!=4 or not y.isdigit() for y in years):
             years=[]
+        today = date.today()
+        years = [y for y in years if y.isascii() and 2008 <= int(y) <= today.year]
         months_raw=raw.get('months',{})
         months={}
         for key in monthly_board_keys:
             values=months_raw.get(key,[]) if isinstance(months_raw,dict) else []
             if isinstance(values,list) and all(isinstance(v,str) and re.fullmatch(r'20\d{2}-(0[1-9]|1[0-2])',v) for v in values):
-                months[key]=tuple(sorted(set(values),reverse=True))
+                months[key]=tuple(sorted({v for v in values if v.isascii() and v <= today.strftime('%Y-%m')},reverse=True))
             else:
                 months[key]=()
         return {'years':tuple(sorted(set(years),reverse=True)),'months':months}
@@ -219,25 +234,30 @@ def load_period_cache(path, monthly_board_keys):
         return empty
 
 
-def fetch_builtin(key,period='all',directory_doc=None,cache_path=None):
+def fetch_builtin(key,period='all',directory_doc=None,cache_path=None,*,cached_months=None):
     if key not in BOARDS: raise ValueError(f'未知内置榜单：{key}')
     if key=='awarded': numbers=fetch_awarded(cache_path); slug=AWARDED; selected='all'
     elif key in MONTHLY_BOARDS:
-        slug,selected=resolve_monthly_prefix(MONTHLY_BOARDS[key],directory_doc or read_directory(),period=None if period in ('','all') else str(period))
-        numbers=parse_table(download(BASE+slug+'.md'),slug)
+        if cached_months is not None:
+            if period not in cached_months or not re.fullmatch(r'20[0-9]{2}-(0[1-9]|1[0-2])', period):
+                raise ValueError(f'{key}: invalid cached month {period}')
+            slug, selected = f'{MONTHLY_BOARDS[key]}-{period}', period
+        else:
+            slug,selected=resolve_monthly_prefix(MONTHLY_BOARDS[key],directory_doc or read_directory(),period=None if period in ('','all') else str(period))
+        numbers=fetch_table(slug)
     else:
         if key=='weekly_hot':
             if period!='weekly': raise ValueError('本周热播只支持 weekly 周期')
-            slug=BOARDS[key][1]; selected='weekly'; numbers=parse_table(download(BASE+slug+'.md'),slug)
+            slug=BOARDS[key][1]; selected='weekly'
         elif key=='javdb_top250' and re.fullmatch(r'20\d{2}',str(period)):
             year=int(period)
             if not 2008<=year<=date.today().year: raise ValueError(f'不支持的 JavDB TOP250 年份：{period}')
             slug=f'javdb-top250-{period}'
             selected=str(period)
-            numbers=parse_table(download(BASE+slug+'.md'),slug)
         else:
             if period not in ('','all'): raise ValueError('固定榜单只支持 all 周期')
-            slug=BOARDS[key][1]; selected='all'; numbers=parse_table(download(BASE+slug+'.md'),slug)
+            slug=BOARDS[key][1]; selected='all'
+        numbers=fetch_table(slug)
     minimum=MIN_ITEMS[key]
     if len(numbers)<minimum: raise ValueError(f'{BOARDS[key][0]} 仅抓到 {len(numbers)} 个番号（至少 {minimum} 个）')
     return numbers,BoardSelection(key,slug,selected)
@@ -246,6 +266,6 @@ def fetch_custom(board, directory_doc=None):
     if board.get('monthly_prefix'):
         slug,period=resolve_monthly_prefix(board['monthly_prefix'],directory_doc or read_directory())
     else: slug,period=board['slug'],'all'
-    numbers=parse_table(download(BASE+slug+'.md'),slug)
+    numbers=fetch_table(slug)
     if len(numbers)<board['min_items']: raise ValueError(f"{board['name']} 仅抓到 {len(numbers)} 个番号（至少 {board['min_items']} 个）")
     return numbers,BoardSelection(board['key'],slug,str(board.get('period') or 'all'))
