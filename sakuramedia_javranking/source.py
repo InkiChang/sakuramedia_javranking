@@ -189,6 +189,8 @@ def download(url, accept):
                                            ssl.SSLEOFError, TransientDownloadError))
             if isinstance(exc, HTTPError):
                 transient = exc.code in (502, 503, 504)
+            if isinstance(exc, UnicodeDecodeError):
+                transient = True
             if not transient or attempt == 2:
                 raise RuntimeError(f'JavRanking 请求失败 {url}: {exc}') from exc
             time.sleep(2 ** attempt)
@@ -367,7 +369,21 @@ def fetch_with_selection(board_key, period='', directory_doc=None):
         slug, selected_period = configured_slug, 'all'
         if period not in ('', 'all'):
             raise ValueError(f'{board_key}: 固定榜单只支持 period=all')
-    numbers = parse_table(download(BASE + slug + '.md', 'text/markdown'), slug)
+    table_error = None
+    for attempt in range(3):
+        try:
+            numbers = parse_table(download(BASE + slug + '.md', 'text/markdown'), slug)
+            table_error = None
+            break
+        except ValueError as exc:
+            table_error = exc
+            # A generated page can be complete enough to pass canonical checks
+            # while its table is still being updated. Re-read only this board.
+            if '榜单行格式变化' not in str(exc) or attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+    if table_error is not None:
+        raise table_error
     minimum = MIN_ITEMS[board_key]
     if len(numbers) < minimum:
         raise ValueError(f'{BOARDS[board_key][0]} 仅抓到 {len(numbers)} 个番号（至少 {minimum} 个）')
